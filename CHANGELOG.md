@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- In the confirmation before "Extract while deleting the archive", the heading sits right next to the warning icon instead of leaving a wide gap.
+
 ## [0.3.1] - 2026-12-01
 
 ### Changed
