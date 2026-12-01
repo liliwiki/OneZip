@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
 ### Changed
 
 - Updated the HatchZip engine from 0.1.10 to 0.1.12.
@@ -14,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - After a wrong password, the password prompt opens again for small archives too. Before, the task could stay at "Password required" until the password was entered from the task list.
 - Closing the password prompt with the title bar's X no longer keeps it from opening for the next encrypted archive.
+- Some zip files encrypted with a non-ASCII password no longer report a wrong password for the right one.
 
 ### Security
 
@@ -75,7 +78,8 @@ First release.
 - Modified copy of Peel 0.8.0: WinZip AE-2 encrypted zip entries no longer fail the CRC check, and 7z archives with encrypted file names decrypt their header.
 - Modified copy of lzma-rust2 0.23: the multi-threaded encoders report progress and honour cancellation.
 
-[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/liliwiki/OneZip/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/liliwiki/OneZip/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/liliwiki/OneZip/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/liliwiki/OneZip/releases/tag/v0.1.0

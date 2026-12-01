@@ -3835,7 +3835,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "onezip-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "interprocess",
@@ -3859,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "onezip-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "onezip-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "crc",
@@ -3897,21 +3897,21 @@ dependencies = [
 
 [[package]]
 name = "onezip-formats"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "onezip-i18n",
 ]
 
 [[package]]
 name = "onezip-i18n"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "onezip-menu"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "onezip-formats",
  "onezip-i18n",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "onezip-settings"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "onezip-i18n",
  "windows",
@@ -3928,7 +3928,7 @@ dependencies = [
 
 [[package]]
 name = "onezip-setup"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "onezip-i18n",
@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "onezip-shell"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "onezip-menu",
  "onezip-settings",
