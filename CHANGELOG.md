@@ -6,11 +6,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Fixed
-
-- Settings pages no longer need horizontal scrolling: long text wraps to the window's width. In a small window the navigation shrinks to icons, and the window can be made smaller than before.
-- Windows that don't fit on the screen (low resolution or high display scaling) open at a size that fits, inside the work area.
-
 ## [0.3.1] - 2026-12-01
 
 ### Changed
@@ -22,6 +17,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - After a wrong password, the password prompt opens again for small archives too. Before, the task could stay at "Password required" until the password was entered from the task list.
 - Closing the password prompt with the title bar's X no longer keeps it from opening for the next encrypted archive.
 - Some zip files encrypted with a non-ASCII password no longer report a wrong password for the right one.
+- Settings pages no longer need horizontal scrolling: long text wraps to the window's width. In a small window the navigation shrinks to icons, and the window can be made smaller than before.
+- Windows that don't fit on the screen (low resolution or high display scaling) open at a size that fits, inside the work area.
+- The confirmation before "Extract while deleting the archive" no longer says extracted parts are removed right away: they are removed in batches, and with plenty of free space possibly only at the end.
 
 ### Security
 

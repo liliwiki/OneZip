@@ -958,8 +958,8 @@ msgstr "Compress"
 
 
 # crates/onezip-app/ui/confirm.slint
-msgid "•  已经解出的部分会立刻从压缩包里删掉，用来腾出空间。"
-msgstr "•  Whatever has been extracted is removed from the archive right away to free space."
+msgid "•  已经解出的部分会分批从压缩包里删掉，用来腾出空间；空间充足时，可能到最后才删。"
+msgstr "•  Extracted parts are deleted in batches; with plenty of space, maybe only at the end."
 
 msgid "•  中途暂停、断电或关机后可以接着解，但压缩包回不到原来的样子。"
 msgstr "•  After a pause, power cut, or shutdown it can continue, but the archive can't be restored."
