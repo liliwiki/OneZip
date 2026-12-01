@@ -190,7 +190,8 @@ fn fill_assoc(d: &SettingsWindow) {
         .filter(|e| assoc::overridden(e))
         .map(|e| format!(".{e}"))
         .collect();
-    d.set_assoc_overridden(overridden.join(t!("、")).into());
+    // 加零宽空格：不然整串扩展名当成一个词，不能换行。
+    d.set_assoc_overridden(overridden.join(&format!("{}\u{200b}", t!("、"))).into());
 }
 
 /// 换了语言后，已关联的格式在注册表里的名字（"ZIP 压缩包"、"用 OneZip 打开"）跟着换。

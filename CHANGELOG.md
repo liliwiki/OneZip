@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Settings pages no longer need horizontal scrolling: long text wraps to the window's width. In a small window the navigation shrinks to icons, and the window can be made smaller than before.
+- Windows that don't fit on the screen (low resolution or high display scaling) open at a size that fits, inside the work area.
+
 ## [0.3.1] - 2026-12-01
 
 ### Changed

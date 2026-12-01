@@ -16,11 +16,12 @@ mod imp {
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GWLP_HWNDPARENT,
-        GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
-        SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+        GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsZoomed,
+        SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPos, ShowWindow,
     };
 
@@ -84,6 +85,30 @@ mod imp {
             let x = or.left + ((or.right - or.left) - cw) / 2;
             let y = or.top + ((or.bottom - or.top) - ch) / 2;
             let _ = SetWindowPos(c, None, x, y.max(0), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        }
+    }
+
+    /// 窗口超出屏幕（去掉任务栏）时缩小并移进来：屏幕分辨率低或缩放大时，默认大小可能放不下。
+    pub fn fit_to_screen(window: &slint::Window) {
+        let Some(h) = hwnd(window) else { return };
+        unsafe {
+            if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+                return;
+            }
+            let mut r = RECT::default();
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetWindowRect(h, &mut r).is_err()
+                || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+            {
+                return;
+            }
+            let (x, y, w, h_) = super::fit((r.left, r.top, r.right, r.bottom), {
+                let a = info.rcWork;
+                (a.left, a.top, a.right, a.bottom)
+            });
+            if (x, y, w, h_) != (r.left, r.top, r.right - r.left, r.bottom - r.top) {
+                let _ = SetWindowPos(h, None, x, y, w, h_, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -274,6 +299,7 @@ mod imp {
     pub fn bring_to_front(_window: &slint::Window) {}
     pub fn set_owner(_child: &slint::Window, _owner: &slint::Window) {}
     pub fn center_on(_child: &slint::Window, _owner: &slint::Window) {}
+    pub fn fit_to_screen(_window: &slint::Window) {}
     pub fn allow_any_foreground() {}
     pub fn set_clipboard(_text: &str) -> bool {
         false
@@ -290,16 +316,34 @@ mod imp {
 #[cfg(windows)]
 pub use imp::hwnd;
 pub use imp::{
-    allow_any_foreground, bring_to_front, center_on, recycle, set_clipboard, set_owner, shell_open, windows_version,
+    allow_any_foreground, bring_to_front, center_on, fit_to_screen, recycle, set_clipboard, set_owner, shell_open, windows_version,
 };
+
+/// 窗口 `r` 放进工作区 `area` 后的 (x, y, 宽, 高)；两者都是 (左, 上, 右, 下)。放得下就不动。
+#[cfg(any(windows, test))]
+fn fit(r: (i32, i32, i32, i32), area: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let w = (r.2 - r.0).min(area.2 - area.0);
+    let h = (r.3 - r.1).min(area.3 - area.1);
+    let x = r.0.min(area.2 - w).max(area.0);
+    let y = r.1.min(area.3 - h).max(area.1);
+    (x, y, w, h)
+}
 
 /// 显示并提到最前。窗口可能要等事件循环跑一轮才真正创建，所以稍后再提一次。
 pub fn present<C: ComponentHandle + 'static>(component: &C) {
+    // 已经开着的窗口可能是用户自己放到屏幕边上的，不去动它。
+    let first = !component.window().is_visible();
     let _ = component.show();
+    if first {
+        fit_to_screen(component.window());
+    }
     bring_to_front(component.window());
     let weak = component.as_weak();
     slint::Timer::single_shot(Duration::from_millis(60), move || {
         if let Some(c) = weak.upgrade() {
+            if first {
+                fit_to_screen(c.window());
+            }
             bring_to_front(c.window());
         }
     });
@@ -313,6 +357,7 @@ pub fn present_owned<C: ComponentHandle + 'static, O: ComponentHandle + 'static>
     let _ = dialog.show();
     set_owner(dialog.window(), owner.window());
     center_on(dialog.window(), owner.window());
+    fit_to_screen(dialog.window());
     bring_to_front(dialog.window());
     let d = dialog.as_weak();
     let o = owner.as_weak();
@@ -320,7 +365,22 @@ pub fn present_owned<C: ComponentHandle + 'static, O: ComponentHandle + 'static>
         if let (Some(d), Some(o)) = (d.upgrade(), o.upgrade()) {
             set_owner(d.window(), o.window());
             center_on(d.window(), o.window());
+            fit_to_screen(d.window());
             bring_to_front(d.window());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    #[test]
+    fn windows_are_kept_inside_the_work_area() {
+        let area = (0, 0, 960, 500);
+        assert_eq!(fit((100, 50, 700, 400), area), (100, 50, 600, 350), "放得下：不动");
+        assert_eq!(fit((500, 200, 1100, 550), area), (360, 150, 600, 350), "超出右下：移进来");
+        assert_eq!(fit((40, -60, 1000, 600), area), (0, 0, 960, 500), "太大：缩到工作区大小");
+        assert_eq!(fit((-2000, -900, -1400, -500), (-1920, -1080, 0, -40)), (-1920, -900, 600, 400), "左边的副屏");
+    }
 }
