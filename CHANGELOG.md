@@ -6,10 +6,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Fixed
-
-- In the confirmation before "Extract while deleting the archive", the heading sits right next to the warning icon instead of leaving a wide gap.
-
 ## [0.3.1] - 2026-12-01
 
 ### Changed
@@ -24,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Settings pages no longer need horizontal scrolling: long text wraps to the window's width. In a small window the navigation shrinks to icons, and the window can be made smaller than before.
 - Windows that don't fit on the screen (low resolution or high display scaling) open at a size that fits, inside the work area.
 - The confirmation before "Extract while deleting the archive" no longer says extracted parts are removed right away: they are removed in batches, and with plenty of free space possibly only at the end.
+- In the confirmation before "Extract while deleting the archive", the heading sits right next to the warning icon instead of leaving a wide gap.
 
 ### Security
 
