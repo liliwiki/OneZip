@@ -432,14 +432,14 @@ fn sevenz_cancel_is_prompt_and_clean() {
     assert!(!left.iter().any(|n| n.starts_with("大块.7z")), "{left:?}");
 }
 
-/// zip 的中文密码：7-Zip 和现在的 OneZip 用系统代码页（中文 Windows 上是 GBK），
+/// zip 的中文密码：7-Zip（17.00 起）按系统代码页解密，现在的 OneZip 也用它加密（中文 Windows 上是 GBK），
 /// 旧版 OneZip 用 UTF-8。两种都要能解开：保留原包（7z.dll）和边解压边删（HatchZip）。
 #[test]
 fn zip_chinese_password_either_encoding() {
     use std::io::Write;
     let pw = "密码123";
     let encodings = hatchzip_core::archive::zip_password_bytes(pw);
-    assert_eq!(encodings.last().unwrap(), pw.as_bytes());
+    assert_eq!(encodings.first().unwrap(), pw.as_bytes());
     for (i, bytes) in encodings.iter().enumerate() {
         for keep in [true, false] {
             let dir = tempfile::tempdir().unwrap();

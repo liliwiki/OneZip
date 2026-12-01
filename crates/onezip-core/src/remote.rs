@@ -21,7 +21,7 @@ use peel::progress::ProgressState;
 
 use crate::{Confirm, Event, ExtractRequest, Observer, Outcome, Placement};
 
-/// 本地文件里交给 Peel 的格式：hatchzip-core 0.1.10 不支持的那些。
+/// 本地文件里交给 Peel 的格式（hatchzip-core 0.1.10 还不支持 tar.zst，0.1.12 起支持，这里没有跟着改）。
 /// 用 Peel 解本地文件。`keep_source` 为假时边解边打洞，完成后删除原文件。
 /// 进度检查点在原文件旁边，同样的请求再调一次即从断点继续。
 pub(crate) fn extract_file(

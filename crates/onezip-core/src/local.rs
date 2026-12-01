@@ -15,7 +15,7 @@ use hatchzip_core::archive::storage::Reads;
 use hatchzip_core::engine::{self, Job, Progress, Run};
 use hatchzip_core::journal::{Journal, Paths};
 use hatchzip_core::replace::Choices;
-use hatchzip_core::session::{self, State};
+use hatchzip_core::session::{self, Output, State};
 
 use crate::route::Local;
 use crate::{Confirm, Conflict, Event, ExtractRequest, Observer, Outcome, Placement, Source, human};
@@ -37,7 +37,7 @@ pub fn list(archive: &Path, password: Option<String>) -> Result<Vec<Entry>> {
     if onezip_formats::engine(&archive.to_string_lossy()) == onezip_formats::Engine::SevenZip {
         return crate::sevenzip::list(archive, password);
     }
-    let job = match open(archive, None, false, password)?.0 {
+    let job = match open(archive, Output::Default, false, password)?.0 {
         State::Fresh(job, _) | State::Resume(job, _) => job,
         State::Orphan(_) => bail!(t!("这个压缩包里已经没有剩余内容")),
     };
@@ -61,7 +61,7 @@ pub fn test(archive: &Path, password: Option<String>, observer: Observer) -> Res
     if onezip_formats::engine(&archive.to_string_lossy()) == onezip_formats::Engine::SevenZip {
         return crate::sevenzip::test(archive, password, observer);
     }
-    let job = match open(archive, None, false, password)?.0 {
+    let job = match open(archive, Output::Default, false, password)?.0 {
         State::Fresh(job, _) => job,
         _ => bail!(t!("这个压缩包正解到一半，不能测试；继续解压即可完成")),
     };
@@ -74,9 +74,19 @@ pub fn test(archive: &Path, password: Option<String>, observer: Observer) -> Res
         .context(t!("压缩包已损坏"))
 }
 
+/// 请求里的输出目录是谁定的。`Smart` 时它是界面按压缩包名字在所选文件夹里算出来的子文件夹，
+/// 可能被压缩包的来源事先放成一个链接，所以按"算出来的"处理；其余是用户原样给的（命令行 -o）。
+fn destination(req: &ExtractRequest) -> Output {
+    match &req.output {
+        None => Output::Default,
+        Some(o) if req.placement == Placement::Smart => Output::Computed(o.clone()),
+        Some(o) => Output::Named(o.clone()),
+    }
+}
+
 fn open(
     archive: &Path,
-    output: Option<PathBuf>,
+    output: Output,
     writable: bool,
     password: Option<String>,
 ) -> Result<(State, Paths)> {
@@ -86,6 +96,7 @@ fn open(
         &primary,
         &paths,
         output,
+        None,
         writable,
         password,
         &reads,
@@ -186,7 +197,7 @@ fn extract_one(
         session::keeps_archive(&journal, true)?;
     }
 
-    let (state, paths) = open(archive, req.output.clone(), true, req.password.clone())?;
+    let (state, paths) = open(archive, destination(req), true, req.password.clone())?;
 
     let (job, journal, resuming) = match state {
         State::Orphan(mut journal) => {

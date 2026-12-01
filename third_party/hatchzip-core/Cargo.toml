@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.93"
 name = "hatchzip-core"
-version = "0.1.10"
+version = "0.1.12"
 build = false
 autolib = false
 autobins = false
@@ -73,6 +73,9 @@ optional = true
 [dependencies.anyhow]
 version = "1.0.104"
 
+[dependencies.bzip2]
+version = "0.6.1"
+
 [dependencies.cbc]
 version = "0.2.1"
 optional = true
@@ -87,7 +90,7 @@ version = "1.1.0"
 version = "0.6.8"
 
 [dependencies.lzma-rust2]
-version = "0.24.0"
+version = "0.25.0"
 features = [
     "std",
     "optimization",
@@ -109,7 +112,7 @@ features = ["derive"]
 version = "1.0.154"
 
 [dependencies.sevenz-rust2]
-version = "0.24.1"
+version = "0.25.0"
 features = ["compress"]
 default-features = false
 
@@ -129,6 +132,9 @@ optional = true
 
 [dependencies.zip]
 version = "9"
+
+[dependencies.zstd]
+version = "0.14.3"
 
 [dev-dependencies.tempfile]
 version = "3.27.0"

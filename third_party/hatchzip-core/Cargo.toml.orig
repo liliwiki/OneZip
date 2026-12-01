@@ -12,6 +12,7 @@ categories = ["compression", "filesystem"]
 
 [dependencies]
 anyhow.workspace = true
+bzip2 = "0.6.1"
 crc32fast = "1.5.3"
 fs4 = "1.1.0"
 # Pure Rust zlib with the C API, for inflatePrime, inflateSetDictionary and
@@ -23,7 +24,13 @@ libz-rs-sys = "0.6.8"
 # sevenz-rust2. The container itself is parsed in archive/xz.rs, since the
 # crate's container types are private. Core only decodes: the encoder and
 # lzip halves stay out of this build.
-lzma-rust2 = { version = "0.24.0", default-features = false, features = ["std", "optimization"] }
+lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "optimization"] }
+# A zstd stream is a sequence of independent frames, so a frame start is a
+# resume point that needs no window. The frame structure is parsed in
+# archive/tarzst.rs; this crate decodes one bounded frame at a time. Already
+# in the tree through sevenz-rust2, but named directly so a change to that
+# dependency's features cannot remove it.
+zstd.workspace = true
 rayon = "1.12.0"
 serde.workspace = true
 serde_json.workspace = true
@@ -81,4 +88,4 @@ rar = ["dep:unrar-ng-sys", "dep:aes", "dep:cbc", "dep:pbkdf2", "dep:sha2"]
 libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Time"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Time"] }

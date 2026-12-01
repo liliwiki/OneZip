@@ -23,7 +23,7 @@ anyhow = "1.0.100"
 # 打开 `rar` 特性：RAR4/RAR5、分卷、密码、加密文件名都由它处理。它会编译 UnRAR 的
 # C++ 源码（UnRAR 许可，见 third_party/hatchzip-core/LICENSE-UNRAR），需要 MSVC。
 # 用的是 third_party/hatchzip-core 里改过的副本（见文件末尾的 [patch.crates-io]）。
-hatchzip-core = { version = "=0.1.10", features = ["rar"] }
+hatchzip-core = { version = "=0.1.12", features = ["rar"] }
 
 # 边下载边解压：Peel 的引擎（MIT OR Apache-2.0）。尚未发布到 crates.io，
 # 固定到 agouin/peel 的 v0.8.0 提交。
@@ -39,7 +39,7 @@ strip = true
 opt-level = 2
 debug = false
 
-# HatchZip 0.1.10 在 Windows 上每写完一个文件就单独刷一次盘，大量小文件时很慢。
+# HatchZip 在 Windows 上每写完一个文件就单独刷一次盘，大量小文件时很慢。
 # third_party/hatchzip-core 改成批次提交时并行刷盘，改动见其 ONEZIP-CHANGES.md。
 [patch.crates-io]
 hatchzip-core = { path = "third_party/hatchzip-core" }

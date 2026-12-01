@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the HatchZip engine from 0.1.10 to 0.1.12.
+
+### Security
+
+- Progress files planted next to an archive are no longer followed when a destination folder is given ("Extract to…" or `-o`) unless this computer recorded starting that extraction. Before, a planted file could make OneZip truncate the archive and overwrite files in that folder ([GHSA-4cc7-h3c8-3xm8](https://github.com/xevrion/hatchzip/security/advisories/GHSA-4cc7-h3c8-3xm8)).
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

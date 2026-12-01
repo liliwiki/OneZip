@@ -461,9 +461,11 @@ fn write_zip(file: File, items: &[Item], req: &CompressRequest, ctx: &Ctx) -> Re
         };
         opts = opts.large_file(item.size >= 0xFFFF_FFFF);
         if req.password.is_some() {
-            // 和 7-Zip 一样用系统的 ANSI 代码页（中文 Windows 上是 GBK），
+            // 用系统的 ANSI 代码页（中文 Windows 上是 GBK）：7-Zip 17.00 起按它解密，
             // 否则含中文的密码在 7-Zip 里打不开；代码页里没有的字符才用 UTF-8。
-            opts = opts.with_aes_encryption_bytes(AesMode::Aes256, &zip_pw[0]);
+            // `zip_password_bytes` 先给 UTF-8、再给 ANSI，所以取最后一个。
+            let pw = zip_pw.last().expect("at least UTF-8");
+            opts = opts.with_aes_encryption_bytes(AesMode::Aes256, pw);
         }
         zw.start_file(item.name.as_str(), opts)?;
         io::copy(&mut ctx.open(item)?, &mut zw)
