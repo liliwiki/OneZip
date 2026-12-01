@@ -10,6 +10,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Updated the HatchZip engine from 0.1.10 to 0.1.12.
 
+### Fixed
+
+- After a wrong password, the password prompt opens again for small archives too. Before, the task could stay at "Password required" until the password was entered from the task list.
+- Closing the password prompt with the title bar's X no longer keeps it from opening for the next encrypted archive.
+
 ### Security
 
 - Progress files planted next to an archive are no longer followed when a destination folder is given ("Extract to…" or `-o`) unless this computer recorded starting that extraction. Before, a planted file could make OneZip truncate the archive and overwrite files in that folder ([GHSA-4cc7-h3c8-3xm8](https://github.com/xevrion/hatchzip/security/advisories/GHSA-4cc7-h3c8-3xm8)).

@@ -63,7 +63,7 @@ pub(super) struct App {
     /// 打开中的对话框，防止被提前释放。
     pub(super) compress: RefCell<Option<CompressDialog>>,
     pub(super) password: RefCell<Option<PasswordDialog>>,
-    /// 已经自动弹过密码框的任务（输入后又报密码错误时会移出，再弹一次）。
+    /// 已经自动弹过密码框的任务（输入密码后移出，密码不对就再弹一次）。
     pub(super) prompted: RefCell<HashSet<u64>>,
     /// 打开着的校验值结果窗口。
     pub(super) hashes: RefCell<Vec<HashDialog>>,
