@@ -55,6 +55,29 @@ pub fn parse(json: &[u8]) -> Result<Release> {
     })
 }
 
+/// Release 正文里中文那份前面的标记。正文先是英文，然后是这个标记，后面是折叠起来的中文：
+/// `<details>`、`<summary>简体中文</summary>`、中文说明、`</details>`（`packaging/release.ps1` 生成）。
+pub const ZH_MARKER: &str = "<!-- zh-CN -->";
+
+/// 从双语的 Release 正文里取界面语言那一份：中文界面取中文，其他取英文。
+/// 没有 [`ZH_MARKER`] 的旧正文原样返回；缺一种语言时用另一种。
+pub fn localized_notes(body: &str, chinese: bool) -> String {
+    let Some((en, zh)) = body.split_once(ZH_MARKER) else {
+        return body.trim().to_string();
+    };
+    let en = en.trim();
+    let zh = zh
+        .lines()
+        .filter(|l| {
+            let l = l.trim();
+            !(l == "<details>" || l == "</details>" || (l.starts_with("<summary>") && l.ends_with("</summary>")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let zh = zh.trim();
+    if (chinese && !zh.is_empty()) || en.is_empty() { zh } else { en }.to_string()
+}
+
 fn parts(v: &str) -> Vec<u64> {
     v.split(['-', '+']).next().unwrap_or(v).split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
@@ -170,6 +193,18 @@ mod tests {
         assert_eq!(r.sha_url, "https://x/s.sha256");
         assert_eq!(r.notes, "新功能");
         assert!(parse(br#"{"tag_name": "v1", "assets": []}"#).is_err());
+    }
+
+    #[test]
+    fn notes_follow_language() {
+        let body = "# OneZip v0.4.0\r\n\r\n- New\r\n\r\n<!-- zh-CN -->\r\n<details>\r\n<summary>简体中文</summary>\r\n\r\n# OneZip v0.4.0\r\n\r\n- 新功能\r\n\r\n</details>\r\n";
+        assert_eq!(localized_notes(body, false), "# OneZip v0.4.0\r\n\r\n- New");
+        assert_eq!(localized_notes(body, true), "# OneZip v0.4.0\n\n- 新功能");
+        // 旧正文没有标记，原样显示
+        assert_eq!(localized_notes("新功能\n", false), "新功能");
+        // 缺一种语言时用另一种
+        assert_eq!(localized_notes("- New\n<!-- zh-CN -->\n", true), "- New");
+        assert_eq!(localized_notes("<!-- zh-CN -->\n- 新功能", false), "- 新功能");
     }
 
     #[test]

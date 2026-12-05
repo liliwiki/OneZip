@@ -151,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File packaging\release.ps1 -DryRun   # check
 powershell -ExecutionPolicy Bypass -File packaging\release.ps1           # checks, packages, uploads; asks you to type the version first
 ```
 
-The script checks that the code is committed and pushed to `main`, that this version hasn't been released, and that the signing certificate is present; then it runs clippy and the tests, packages, and uploads the installer and its `.sha256` file. The release notes come from `docs/release-notes/v<version>-zh-CN.md`.
+The script checks that the code is committed and pushed to `main`, that this version hasn't been released, and that the signing certificate is present; then it runs clippy and the tests, packages, and uploads the installer and its `.sha256` file. The release title is the tag (`v<version>`). The release notes are built from `docs/release-notes/v<version>-en.md` followed by a collapsed copy of `v<version>-zh-CN.md`; OneZip shows the one that matches its interface language when it finds an update.
 
 ## Versioning
 

@@ -188,10 +188,12 @@ fn show(app: &Rc<App>, rel: Release, automatic: bool) {
     }
     let Ok(d) = UpdateDialog::new() else { return };
     d.set_heading(t!("OneZip {} 已发布（你现在用的是 {}）", rel.version, update::current()).into());
-    d.set_notes(if rel.notes.trim().is_empty() {
+    // Release 正文是双语的，只显示界面语言那一份
+    let notes = update::localized_notes(&rel.notes, onezip_i18n::lang() == onezip_i18n::Lang::Zh);
+    d.set_notes(if notes.is_empty() {
         t!("更新说明见发布页：\n{}", rel.page).into()
     } else {
-        rel.notes.clone().into()
+        notes.into()
     });
     d.set_automatic(automatic);
 

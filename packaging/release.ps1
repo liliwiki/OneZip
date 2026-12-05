@@ -9,7 +9,9 @@
   版本号取自 Cargo.toml，标签为 v<版本>。上传两个文件，名字是 OneZip 检查更新时认的：
     OneZip-<版本>-Setup.exe
     OneZip-<版本>-Setup.exe.sha256   内容："<小写 SHA-256>  OneZip-<版本>-Setup.exe"
-  发布说明取 docs/release-notes/v<版本>-zh-CN.md，末尾没有 SHA-256 一节就自动补上。
+  Release 标题就是标签（v<版本>）。发布说明由 docs/release-notes/v<版本>-en.md 和 -zh-CN.md 拼成：
+  先是英文，再是 <!-- zh-CN --> 标记和折叠起来的中文（OneZip 检查更新时按界面语言取一份）。
+  两份里互相跳转的链接行去掉；末尾没有 SHA-256 一节就各自补上。
 
   正式发布前要求：
     - 工作区干净，当前在 main 分支，并且已经推送（HEAD 和 origin/main 相同），
@@ -67,8 +69,9 @@ $cert = Get-ChildItem Cert:\CurrentUser\My |
     Sort-Object NotAfter -Descending | Select-Object -First 1
 if (-not $cert) { Fail "证书库里没有有效的签名证书 $publisher。请先从备份导入，不要新建" }
 Write-Host "签名证书：$($cert.Thumbprint)，有效期到 $($cert.NotAfter.ToString('yyyy-MM-dd'))"
-$notesFile = "docs\release-notes\$tag-zh-CN.md"
-if (-not (Test-Path $notesFile)) { $problems += "没有发布说明 $notesFile" }
+$notesEn = "docs\release-notes\$tag-en.md"
+$notesZh = "docs\release-notes\$tag-zh-CN.md"
+foreach ($f in $notesEn, $notesZh) { if (-not (Test-Path $f)) { $problems += "没有发布说明 $f" } }
 if ($problems) {
     $problems | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
     if (-not $DryRun) { Fail "上面的问题要先解决" }
@@ -112,12 +115,21 @@ $shaFile = "$setup.sha256"
 Write-Host "$hash  $setupName"
 
 $notesOut = Join-Path $root "target\dist\release-notes-$tag.md"
-if (Test-Path $notesFile) {
-    $notes = Get-Content $notesFile -Raw -Encoding UTF8
-    if ($notes -notmatch '## SHA-256') {
-        $fence = '```'
-        $notes = $notes.TrimEnd() + "`n`n## SHA-256`n`n${fence}text`n$($hash.ToUpper())  $setupName`n$fence`n"
+function ReadNotes($path) {
+    $fence = '```'
+    $text = (Get-Content $path -Raw -Encoding UTF8) -replace "`r`n", "`n"
+    # 去掉 "[English →](…)" / "[简体中文 →](…)" 这类互相跳转的行，Release 页面上两种语言都在
+    $text = ($text -split "`n" | Where-Object { $_ -notmatch '^\[(English|简体中文|中文|中文版) →\]\(.*\)\s*$' }) -join "`n"
+    # 指向仓库里文件的相对链接（../../SECURITY.md）在 Release 页面上打不开，改成完整网址
+    $text = [regex]::Replace($text, '\]\((?:\.\./)+([^)#][^)]*)\)', "](https://github.com/$repo/blob/main/`$1)")
+    $text = $text.Trim()
+    if ($text -notmatch '## SHA-256') {
+        $text += "`n`n## SHA-256`n`n${fence}text`n$($hash.ToUpper())  $setupName`n$fence"
     }
+    return $text
+}
+if ((Test-Path $notesEn) -and (Test-Path $notesZh)) {
+    $notes = (ReadNotes $notesEn) + "`n`n<!-- zh-CN -->`n<details>`n<summary>简体中文</summary>`n`n" + (ReadNotes $notesZh) + "`n`n</details>`n"
     [IO.File]::WriteAllText($notesOut, $notes, (New-Object Text.UTF8Encoding $false))
 }
 
@@ -138,7 +150,7 @@ if (-not $Yes) {
     if ($answer -ne $version) { Fail "没有确认" }
 }
 Step "上传到 GitHub"
-$create = Run { gh release create $tag $setup $shaFile -R $repo --target $head --title "OneZip $version" --notes-file $notesOut }
+$create = Run { gh release create $tag $setup $shaFile -R $repo --target $head --title $tag --notes-file $notesOut }
 Write-Host $create.Out
 if ($create.Code -ne 0) { Fail "gh release create 失败" }
 
