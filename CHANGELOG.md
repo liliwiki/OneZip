@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Release pages are back to one language: the body is the English notes with a "简体中文 →" link to `docs/release-notes/v<version>-zh-CN.md`. OneZip in Chinese downloads that file from the repository to show the Chinese notes, and falls back to the release body if it can't. When the GitHub API can't be reached, the notes are also downloaded from the repository instead of being left out. Existing releases were republished in this form.
+
 ## [0.3.2] - 2026-12-05
 
 ### Added

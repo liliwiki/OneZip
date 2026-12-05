@@ -9,9 +9,9 @@
   版本号取自 Cargo.toml，标签为 v<版本>。上传两个文件，名字是 OneZip 检查更新时认的：
     OneZip-<版本>-Setup.exe
     OneZip-<版本>-Setup.exe.sha256   内容："<小写 SHA-256>  OneZip-<版本>-Setup.exe"
-  Release 标题就是标签（v<版本>）。发布说明由 docs/release-notes/v<版本>-en.md 和 -zh-CN.md 拼成：
-  先是英文，再是 <!-- zh-CN --> 标记和折叠起来的中文（OneZip 检查更新时按界面语言取一份）。
-  两份里互相跳转的链接行去掉；末尾没有 SHA-256 一节就各自补上。
+  Release 标题就是标签（v<版本>）。发布说明取 docs/release-notes/v<版本>-en.md，里面的
+  "[简体中文 →]" 改成指向仓库里 v<版本>-zh-CN.md 的完整网址；末尾没有 SHA-256 一节就自动补上。
+  中文界面的 OneZip 检查更新时直接从仓库下载 v<版本>-zh-CN.md，所以两份都要先推送到 main。
 
   正式发布前要求：
     - 工作区干净，当前在 main 分支，并且已经推送（HEAD 和 origin/main 相同），
@@ -115,22 +115,18 @@ $shaFile = "$setup.sha256"
 Write-Host "$hash  $setupName"
 
 $notesOut = Join-Path $root "target\dist\release-notes-$tag.md"
-function ReadNotes($path) {
+if (Test-Path $notesEn) {
     $fence = '```'
-    $text = (Get-Content $path -Raw -Encoding UTF8) -replace "`r`n", "`n"
-    # 去掉 "[English →](…)" / "[简体中文 →](…)" 这类互相跳转的行，Release 页面上两种语言都在
-    $text = ($text -split "`n" | Where-Object { $_ -notmatch '^\[(English|简体中文|中文|中文版) →\]\(.*\)\s*$' }) -join "`n"
-    # 指向仓库里文件的相对链接（../../SECURITY.md）在 Release 页面上打不开，改成完整网址
-    $text = [regex]::Replace($text, '\]\((?:\.\./)+([^)#][^)]*)\)', "](https://github.com/$repo/blob/main/`$1)")
-    $text = $text.Trim()
-    if ($text -notmatch '## SHA-256') {
-        $text += "`n`n## SHA-256`n`n${fence}text`n$($hash.ToUpper())  $setupName`n$fence"
+    $notes = (Get-Content $notesEn -Raw -Encoding UTF8) -replace "`r`n", "`n"
+    # 相对链接在 Release 页面上打不开，改成仓库里的完整网址：
+    # "[简体中文 →](v0.3.2-zh-CN.md)" 指向同目录的中文说明，"../../SECURITY.md" 指向仓库根目录
+    $notes = [regex]::Replace($notes, '\]\((?:\.\./)+([^)#][^)]*)\)', "](https://github.com/$repo/blob/main/`$1)")
+    $notes = [regex]::Replace($notes, '\]\(([^)/:#][^)/:]*\.md)\)', "](https://github.com/$repo/blob/main/docs/release-notes/`$1)")
+    $notes = $notes.Trim()
+    if ($notes -notmatch '## SHA-256') {
+        $notes += "`n`n## SHA-256`n`n${fence}text`n$($hash.ToUpper())  $setupName`n$fence"
     }
-    return $text
-}
-if ((Test-Path $notesEn) -and (Test-Path $notesZh)) {
-    $notes = (ReadNotes $notesEn) + "`n`n<!-- zh-CN -->`n<details>`n<summary>简体中文</summary>`n`n" + (ReadNotes $notesZh) + "`n`n</details>`n"
-    [IO.File]::WriteAllText($notesOut, $notes, (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($notesOut, $notes + "`n", (New-Object Text.UTF8Encoding $false))
 }
 
 $size = "{0:N1} MB" -f ((Get-Item $setup).Length / 1MB)

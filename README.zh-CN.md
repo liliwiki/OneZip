@@ -151,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File packaging\release.ps1 -DryRun   # 只�
 powershell -ExecutionPolicy Bypass -File packaging\release.ps1           # 检查、打包、上传，上传前要求输入版本号确认
 ```
 
-脚本会检查代码已经提交并推送到 `main`、这个版本还没发布过、本机有签名证书，然后跑 clippy 和测试、打包，上传安装程序和 `.sha256` 文件。Release 标题就是标签（`v<版本>`）。发布说明由 `docs/release-notes/v<版本>-en.md` 和折叠起来的 `v<版本>-zh-CN.md` 拼成，OneZip 检查到更新时按界面语言显示其中一份。
+脚本会检查代码已经提交并推送到 `main`、这个版本还没发布过、本机有签名证书，然后跑 clippy 和测试、打包，上传安装程序和 `.sha256` 文件。Release 标题就是标签（`v<版本>`）。发布说明取 `docs/release-notes/v<版本>-en.md`，里面有跳到 `v<版本>-zh-CN.md` 的链接；中文界面的 OneZip 检查到更新时从 `main` 下载 `v<版本>-zh-CN.md` 来显示，所以两份都要先推送。
 
 ## 版本
 

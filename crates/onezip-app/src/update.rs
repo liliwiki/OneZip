@@ -16,9 +16,13 @@ pub const API: &str = "https://api.github.com/repos/liliwiki/OneZip/releases/lat
 /// 不走接口的办法：这个网页会跳到最新正式版的页面（`…/releases/tag/v0.2.0`）。
 const LATEST_PAGE: &str = "https://github.com/liliwiki/OneZip/releases/latest";
 const DOWNLOAD: &str = "https://github.com/liliwiki/OneZip/releases/download";
+/// 仓库里每个版本的更新说明：`v<版本>-zh-CN.md`、`v<版本>-en.md`。
+const NOTES: &str = "https://raw.githubusercontent.com/liliwiki/OneZip/main/docs/release-notes";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
+    /// 标签，如 `v0.2.0`。
+    pub tag: String,
     /// 不带 v，如 `0.2.0`。
     pub version: String,
     pub page: String,
@@ -47,6 +51,7 @@ pub fn parse(json: &[u8]) -> Result<Release> {
     let setup_url = find("-Setup.exe").ok_or_else(|| anyhow!(t!("{} 里没有安装包", tag)))?;
     let sha_url = find("-Setup.exe.sha256").ok_or_else(|| anyhow!(t!("{} 里没有安装包的 SHA-256", tag)))?;
     Ok(Release {
+        tag: tag.to_string(),
         version,
         page: v["html_url"].as_str().unwrap_or_default().to_string(),
         notes: v["body"].as_str().unwrap_or_default().to_string(),
@@ -55,27 +60,38 @@ pub fn parse(json: &[u8]) -> Result<Release> {
     })
 }
 
-/// Release 正文里中文那份前面的标记。正文先是英文，然后是这个标记，后面是折叠起来的中文：
-/// `<details>`、`<summary>简体中文</summary>`、中文说明、`</details>`（`packaging/release.ps1` 生成）。
-pub const ZH_MARKER: &str = "<!-- zh-CN -->";
-
-/// 从双语的 Release 正文里取界面语言那一份：中文界面取中文，其他取英文。
-/// 没有 [`ZH_MARKER`] 的旧正文原样返回；缺一种语言时用另一种。
-pub fn localized_notes(body: &str, chinese: bool) -> String {
-    let Some((en, zh)) = body.split_once(ZH_MARKER) else {
-        return body.trim().to_string();
-    };
-    let en = en.trim();
-    let zh = zh
+/// 去掉更新说明里 "[English →](…)" / "[简体中文 →](…)" 这类切换语言的行，弹窗里点不了。
+pub fn strip_language_links(notes: &str) -> String {
+    notes
         .lines()
         .filter(|l| {
             let l = l.trim();
-            !(l == "<details>" || l == "</details>" || (l.starts_with("<summary>") && l.ends_with("</summary>")))
+            !["[English →](", "[简体中文 →](", "[中文版 →](", "[中文 →]("].iter().any(|p| l.starts_with(p) && l.ends_with(')'))
         })
         .collect::<Vec<_>>()
-        .join("\n");
-    let zh = zh.trim();
-    if (chinese && !zh.is_empty()) || en.is_empty() { zh } else { en }.to_string()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// 界面语言那一份更新说明。Release 正文是英文（`packaging/release.ps1` 用 `v<版本>-en.md`
+/// 生成），中文那份在仓库的 `docs/release-notes/v<版本>-zh-CN.md`，中文界面时去下载；
+/// 下载不到就用 Release 正文。没走接口（没有正文）时英文那份也从仓库下载。
+fn localized_notes(rel: &Release, chinese: bool) -> String {
+    let fetch = |suffix: &str| {
+        onezip_core::http::get(&format!("{NOTES}/{}-{suffix}.md", rel.tag))
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .filter(|t| !t.trim().is_empty())
+    };
+    let notes = if chinese {
+        fetch("zh-CN").unwrap_or_else(|| rel.notes.clone())
+    } else if rel.notes.trim().is_empty() {
+        fetch("en").unwrap_or_default()
+    } else {
+        rel.notes.clone()
+    };
+    strip_language_links(&notes)
 }
 
 fn parts(v: &str) -> Vec<u64> {
@@ -93,11 +109,14 @@ pub fn newer(a: &str, b: &str) -> bool {
 
 /// 问 GitHub 最新的正式发布。先用接口（有更新说明）；接口不让用时（不登录每个 IP
 /// 每小时只给 60 次，公司、学校等共用出口很容易用完）改看网页跳转，按命名规则拼出下载地址。
+/// 最新正式版，更新说明已经换成界面语言那一份（见 [`localized_notes`]）。在后台线程调用。
 pub fn latest() -> Result<Release> {
-    match onezip_core::http::get(API).and_then(|json| parse(&json)) {
-        Ok(r) => Ok(r),
-        Err(api) => from_page(&onezip_core::http::final_url(LATEST_PAGE)?).with_context(|| format!("{api:#}")),
-    }
+    let mut rel = match onezip_core::http::get(API).and_then(|json| parse(&json)) {
+        Ok(r) => r,
+        Err(api) => from_page(&onezip_core::http::final_url(LATEST_PAGE)?).with_context(|| format!("{api:#}"))?,
+    };
+    rel.notes = localized_notes(&rel, onezip_i18n::lang() == onezip_i18n::Lang::Zh);
+    Ok(rel)
 }
 
 /// 从最新版页面的网址得出发布信息（没有更新说明）。
@@ -110,6 +129,7 @@ fn from_page(url: &str) -> Result<Release> {
     let version = tag.trim_start_matches(['v', 'V']).to_string();
     let setup = format!("OneZip-{version}-Setup.exe");
     Ok(Release {
+        tag: tag.to_string(),
         page: url.to_string(),
         notes: String::new(),
         setup_url: format!("{DOWNLOAD}/{tag}/{setup}"),
@@ -188,6 +208,7 @@ mod tests {
             ]
         }"#;
         let r = parse(json.as_bytes()).unwrap();
+        assert_eq!(r.tag, "v0.2.0");
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.setup_url, "https://x/s.exe");
         assert_eq!(r.sha_url, "https://x/s.sha256");
@@ -196,20 +217,18 @@ mod tests {
     }
 
     #[test]
-    fn notes_follow_language() {
-        let body = "# OneZip v0.4.0\r\n\r\n- New\r\n\r\n<!-- zh-CN -->\r\n<details>\r\n<summary>简体中文</summary>\r\n\r\n# OneZip v0.4.0\r\n\r\n- 新功能\r\n\r\n</details>\r\n";
-        assert_eq!(localized_notes(body, false), "# OneZip v0.4.0\r\n\r\n- New");
-        assert_eq!(localized_notes(body, true), "# OneZip v0.4.0\n\n- 新功能");
-        // 旧正文没有标记，原样显示
-        assert_eq!(localized_notes("新功能\n", false), "新功能");
-        // 缺一种语言时用另一种
-        assert_eq!(localized_notes("- New\n<!-- zh-CN -->\n", true), "- New");
-        assert_eq!(localized_notes("<!-- zh-CN -->\n- 新功能", false), "- 新功能");
+    fn language_links_are_removed() {
+        let notes = "# OneZip v0.4.0\r\n\r\n> New\r\n\r\n[简体中文 →](https://github.com/liliwiki/OneZip/blob/main/docs/release-notes/v0.4.0-zh-CN.md)\r\n\r\n---\r\n";
+        assert_eq!(strip_language_links(notes), "# OneZip v0.4.0\n\n> New\n\n\n---");
+        assert_eq!(strip_language_links("[English →](v0.4.0-en.md)\n- 新功能"), "- 新功能");
+        // 正文里普通的链接不动
+        assert_eq!(strip_language_links("- 见 [English →](x) 说明"), "- 见 [English →](x) 说明");
     }
 
     #[test]
     fn release_from_latest_page() {
         let r = from_page("https://github.com/liliwiki/OneZip/releases/tag/v0.2.0").unwrap();
+        assert_eq!(r.tag, "v0.2.0");
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.setup_url, "https://github.com/liliwiki/OneZip/releases/download/v0.2.0/OneZip-0.2.0-Setup.exe");
         assert_eq!(r.sha_url, format!("{}.sha256", r.setup_url));
