@@ -1,7 +1,11 @@
-// 所有窗口的底子：统一背景和图标。浅色 / 深色由 Rust 设置各窗口的 Palette.color-scheme。
+// 所有窗口的底子：统一背景、图标和字体。浅色 / 深色由 Rust 设置各窗口的 Palette.color-scheme。
+// 不指定字体时中文、英文和中文里的引号、省略号分别落在不同字体上；微软雅黑 UI 是
+// Windows 自己界面用的字体，中英文都有，Windows 10/11 默认就装了。
+// （同一行汉字大小不一是另一个问题，见 third_party/femtovg/ONEZIP-CHANGES.md。）
 import { Palette } from "std-widgets.slint";
 
 export component ThemedWindow inherits Window {
     background: Palette.background;
+    default-font-family: "Microsoft YaHei UI";
     icon: @image-url("../../../assets/onezip-256.png");
 }

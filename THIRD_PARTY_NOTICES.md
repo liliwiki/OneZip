@@ -33,6 +33,14 @@ OneZip enables HatchZip's `rar` feature, which compiles the UnRAR source code by
 - License: Apache-2.0 — `third_party/lzma-rust2/LICENSE`
 - Changes: the multi-threaded LZMA2 and XZ encoders report progress and honour a cancel flag. See `third_party/lzma-rust2/ONEZIP-CHANGES.md`.
 
+### femtovg
+
+- Project: femtovg — https://github.com/femtovg/femtovg
+- Version: 0.27.0 (crates.io), modified; the canvas Slint's default renderer draws with
+- Location: `third_party/femtovg/`
+- License: MIT OR Apache-2.0 — `third_party/femtovg/LICENSE-MIT`, `third_party/femtovg/LICENSE-APACHE`
+- Changes: glyphs are rasterized without TrueType hinting, which squashed dense Chinese characters in Microsoft YaHei. See `third_party/femtovg/ONEZIP-CHANGES.md`.
+
 ## Redistributed binaries
 
 ### 7-Zip (7z.dll)

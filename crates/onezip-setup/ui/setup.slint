@@ -1,6 +1,7 @@
 import { Button, CheckBox, LineEdit, Palette, ProgressIndicator, VerticalBox, HorizontalBox } from "std-widgets.slint";
 
 export component SetupWindow inherits Window {
+    default-font-family: "Microsoft YaHei UI";
     in property <string> version;
     // 用户选的位置（可以改）；target 是实际会装进去的文件夹，problem 不为空时不能装。
     in-out property <string> location;
@@ -148,6 +149,7 @@ export component SetupWindow inherits Window {
 
 // 卸载：先确认，可选同时删除设置和保存的密码。
 export component UninstallWindow inherits Window {
+    default-font-family: "Microsoft YaHei UI";
     in property <string> version;
     in property <string> location;
     // confirm / working / done / failed
