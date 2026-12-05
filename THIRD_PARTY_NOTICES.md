@@ -7,11 +7,11 @@ The root MIT License applies only to original OneZip source and documentation cr
 ### HatchZip engine (hatchzip-core)
 
 - Project: HatchZip — https://github.com/xevrion/hatchzip
-- Version: 0.1.12 (Git tag v0.1.12), modified
+- Version: 0.1.13 (Git tag v0.1.13), modified
 - Location: `third_party/hatchzip-core/`
 - Copyright: (c) 2026 Yash Bavadiya
 - License: MIT OR Apache-2.0 — `third_party/hatchzip-core/LICENSE-MIT`, `third_party/hatchzip-core/LICENSE-APACHE`
-- Changes: on Windows, files are flushed to disk in parallel when a batch commits instead of one at a time, and ZIP passwords are also tried in the ANSI code page. See `third_party/hatchzip-core/ONEZIP-CHANGES.md`.
+- Changes: on Windows, files are flushed to disk in parallel when a batch commits instead of one at a time, and the function giving a ZIP password's candidate encodings is public. See `third_party/hatchzip-core/ONEZIP-CHANGES.md`.
 
 OneZip enables HatchZip's `rar` feature, which compiles the UnRAR source code by Alexander Roshal into OneZip.exe and onezipc.exe. UnRAR has its own license: `third_party/hatchzip-core/LICENSE-UNRAR`, shipped as `UnRAR-License.txt`. In short, the UnRAR code may be used freely to extract RAR archives, but it may not be used to re-create the RAR compression algorithm.
 
