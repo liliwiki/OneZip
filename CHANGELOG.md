@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-05
+
+### Added
+
+- Update notices follow the interface language: the release notes of a new version are shown in Chinese or English to match OneZip's language. Release bodies hold both, English first and Chinese folded below a `<!-- zh-CN -->` marker; `packaging/release.ps1` builds them from `docs/release-notes/v<version>-en.md` and `-zh-CN.md`, and the release title is the tag.
+
+### Changed
+
+- Updated the HatchZip engine from 0.1.12 to 0.1.13. Its ZIP password change (xevrion/hatchzip#170), which OneZip carried in its patched copy, is now upstream; the patched copy only keeps the parallel flush on Windows and the public `zip_password_bytes`.
+
+### Fixed
+
+- A zip inside a folder whose name looks like a tar archive (such as `backup.tar.old\photos.zip`) is no longer taken for tar when extracting while deleting; the zip signature decides, and `photos.tar.zip` opens as a zip.
+- An interrupted extraction resumes when the archive is opened through a path in another letter case.
+- Sizes just under a unit boundary show as 1.0 MB, not 1000.0 KB, in the progress and browse windows.
+
 ## [0.3.1] - 2026-12-01
 
 ### Changed
