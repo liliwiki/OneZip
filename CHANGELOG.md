@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A zip inside a folder whose name looks like a tar archive (such as `backup.tar.old\photos.zip`) is no longer taken for tar when extracting while deleting; the zip signature decides, and `photos.tar.zip` opens as a zip.
 - An interrupted extraction resumes when the archive is opened through a path in another letter case.
 - Sizes just under a unit boundary show as 1.0 MB, not 1000.0 KB, in the progress and browse windows.
+- Characters with many strokes, such as 缩, were drawn a pixel or two shorter than their neighbours in every window: femtovg, which Slint draws with, ran Microsoft YaHei's TrueType hinting and squashed them. A modified copy in `third_party/femtovg` draws glyphs without hinting. All windows and the installer use Microsoft YaHei UI, so Chinese punctuation and Latin letters match the Chinese text.
 
 ## [0.3.1] - 2026-12-01
 
