@@ -55,8 +55,6 @@ pub(crate) struct Browser {
     pending: Cell<Option<usize>>,
     /// 框选开始前的选择（按着 ctrl 框选时在它上面反选；不按时是空的）。
     band_base: RefCell<BTreeSet<usize>>,
-    /// 这次在列表里按下鼠标之前的选择：拖出去时，按下的那一行原本选中就拖这些。
-    before_press: RefCell<BTreeSet<usize>>,
     password_dialog: RefCell<Option<PasswordDialog>>,
     /// 列表的数据。只换选中状态时原地改，不整个换掉（整个换掉会重建每一行，双击就丢了）。
     rows: Rc<VecModel<BrowseRow>>,
@@ -85,7 +83,6 @@ pub(super) fn open(app: &Rc<App>, archive: PathBuf) {
         anchor: Cell::new(None),
         pending: Cell::new(None),
         band_base: RefCell::new(BTreeSet::new()),
-        before_press: RefCell::new(BTreeSet::new()),
         password_dialog: RefCell::new(None),
         rows: Rc::new(VecModel::default()),
         shown: RefCell::new(None),
@@ -197,19 +194,14 @@ fn wire(b: &Rc<Browser>) {
             open_file(&b, node);
         }
     });
-    w.on_list_pressed(with(|b| {
-        *b.before_press.borrow_mut() = b.selected.borrow().clone();
-    }));
     let me = Rc::downgrade(b);
     w.on_drag_out(move |i| {
         let Some(b) = me.upgrade() else { return };
+        let i = i as usize;
         b.pending.set(None);
-        let Ok(i) = usize::try_from(i) else { return };
-        // 按下的这一项原本就选中：拖原本选中的那些；不然只拖它
-        let picked =
-            if b.before_press.borrow().contains(&i) { b.before_press.borrow().clone() } else { BTreeSet::from([i]) };
-        if *b.selected.borrow() != picked {
-            *b.selected.borrow_mut() = picked;
+        // 拖的是没选中的一项：先只选它（和资源管理器一样）
+        if !b.selected.borrow().contains(&i) {
+            *b.selected.borrow_mut() = BTreeSet::from([i]);
             b.anchor.set(Some(i));
             show(&b);
         }
