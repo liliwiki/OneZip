@@ -46,7 +46,7 @@ export component BrowserWindow inherits ThemedWindow {
     // （从框开始那头的行到另一头的行，都是 -1 表示框里没有行）
     callback band-start(bool);
     callback band-select(int, int);
-    // 在空白处点了一下
+    // 在空白处按下
     callback clear-selection();
 
     // 内容里纵坐标 y 处是第几行；不在任何一行上时是 -1
@@ -139,9 +139,9 @@ export component BrowserWindow inherits ThemedWindow {
                             Text { text: @tr("修改时间"); width: 140px; vertical-alignment: center; font-weight: 600; }
                         }
                     }
-                    // 行和框选。在名称（图标和文字）上按下是选中、拖出这一项；在行的其他地方或下面的空白处
-                    // 按下拖动是框选（和资源管理器的详细信息视图一样）。框选的那块 TouchArea 放在列表下面：
-                    // 名称上的 TouchArea 先拿到事件，列表本身不处理鼠标按下（滚轮也会穿过框选层交给列表）。
+                    // 行和框选。从没选中的项上（或下面的空白处）按下拖动是框选；从选中的项上按下拖动是把
+                    // 选中的项拖到资源管理器。框选的那块 TouchArea 放在列表下面：选中的行上有自己的
+                    // TouchArea，先拿到事件；列表本身不处理鼠标按下（滚轮也会穿过框选层交给列表）。
                     Rectangle {
                         clip: true;
 
@@ -153,6 +153,7 @@ export component BrowserWindow inherits ThemedWindow {
                             property <length> start-y;
                             property <bool> selecting;
                             property <bool> ctrl;
+                            property <bool> shift;
                             // 上一次交给 Rust 的范围，没变就不再发
                             property <int> sent-from: -1;
                             property <int> sent-to: -1;
@@ -189,8 +190,18 @@ export component BrowserWindow inherits ThemedWindow {
                                     self.start-y = self.mouse-y - lv.content-y;
                                     self.selecting = false;
                                     self.ctrl = e.modifiers.control;
+                                    self.shift = e.modifiers.shift;
                                     self.sent-from = -1;
                                     self.sent-to = -1;
+                                    // 不按 ctrl、shift 时一按下就只选它（空白处：全不选），像资源管理器
+                                    if (!self.ctrl && !self.shift) {
+                                        let i = root.row-at(self.start-y);
+                                        if (i >= 0) {
+                                            root.row-pressed(i, false, false);
+                                        } else {
+                                            root.clear-selection();
+                                        }
+                                    }
                                 }
                                 if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                                     self.selecting = false;
@@ -210,13 +221,11 @@ export component BrowserWindow inherits ThemedWindow {
                                 }
                             }
                             clicked => {
-                                if (!self.selecting) {
+                                // 按着 ctrl、shift 点一下：加选、反选、选一段
+                                if (!self.selecting && (self.ctrl || self.shift)) {
                                     let i = root.row-at(self.start-y);
                                     if (i >= 0) {
-                                        root.row-pressed(i, self.ctrl, false);
-                                        root.row-clicked(i);
-                                    } else if (!self.ctrl) {
-                                        root.clear-selection();
+                                        root.row-pressed(i, self.ctrl, self.shift);
                                     }
                                 }
                             }
@@ -245,7 +254,7 @@ export component BrowserWindow inherits ThemedWindow {
                             for row[i] in root.rows: Rectangle {
                                 height: 28px;
                                 background: row.selected ? Palette.selection-background
-                                    : (ta.has-hover || band.hover-row == i) ? Palette.alternate-background : transparent;
+                                    : band.hover-row == i ? Palette.alternate-background : transparent;
                                 HorizontalLayout {
                                     padding-left: 12px;
                                     padding-right: 12px;
@@ -258,7 +267,7 @@ export component BrowserWindow inherits ThemedWindow {
                                         vertical-alignment: center;
                                         color: row.is-dir ? #e8a33d : row.selected ? Palette.selection-foreground : Palette.foreground;
                                     }
-                                    name := Text {
+                                    Text {
                                         text: row.name;
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
@@ -279,10 +288,8 @@ export component BrowserWindow inherits ThemedWindow {
                                         color: row.selected ? Palette.selection-foreground : Palette.foreground;
                                     }
                                 }
-                                // 只盖住图标和名称文字：在这里按下是选中、拖出这一项
-                                ta := TouchArea {
-                                    x: 8px;
-                                    width: name.x + min(name.preferred-width, name.width) + 4px - self.x;
+                                // 选中的行：在这里按下是（可能要）拖到资源管理器
+                                if row.selected: TouchArea {
                                     property <bool> dragged;
                                     pointer-event(e) => {
                                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
