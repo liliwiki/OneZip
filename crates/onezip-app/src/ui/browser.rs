@@ -204,9 +204,13 @@ fn wire(b: &Rc<Browser>) {
     w.on_drag_out(move |i| {
         let Some(b) = me.upgrade() else { return };
         b.pending.set(None);
-        // 从原本选中的一行拖出去：拖原本选中的那些（按下、框选改掉的不算）
-        if i >= 0 && b.before_press.borrow().contains(&(i as usize)) {
-            *b.selected.borrow_mut() = b.before_press.borrow().clone();
+        let Ok(i) = usize::try_from(i) else { return };
+        // 按下的这一项原本就选中：拖原本选中的那些；不然只拖它
+        let picked =
+            if b.before_press.borrow().contains(&i) { b.before_press.borrow().clone() } else { BTreeSet::from([i]) };
+        if *b.selected.borrow() != picked {
+            *b.selected.borrow_mut() = picked;
+            b.anchor.set(Some(i));
             show(&b);
         }
         drag_out(&b);

@@ -46,8 +46,8 @@ export component BrowserWindow inherits ThemedWindow {
     callback band-select(int, int);
     // 列表里按下鼠标（先于别的回调；记下这时的选择）
     callback list-pressed();
-    // 拖出列表左右两边：把选中的项拖到资源管理器。参数是按下的那一行（-1：空白处）：
-    // 它按下前就是选中的，就拖按下前选中的那些
+    // 在某一项上按下往左右拖：拖到资源管理器。参数是按下的那一行：它按下前就是选中的，
+    // 就拖按下前选中的那些，不然只拖它
     callback drag-out(int);
     // 在空白处按下
     callback clear-selection();
@@ -142,9 +142,10 @@ export component BrowserWindow inherits ThemedWindow {
                             Text { text: @tr("修改时间"); width: 140px; vertical-alignment: center; font-weight: 600; }
                         }
                     }
-                    // 行和框选：在列表里按下拖动总是框选（从哪一行、选没选中都一样）；拖出列表左右两边，
-                    // 就把选中的项拖到资源管理器。整块列表的鼠标都由下面这个 TouchArea 处理，它在列表下面：
-                    // 列表本身不处理鼠标按下，滚轮会穿过它交给列表。
+                    // 行和框选：在列表里按下往上下拖是框选（从哪一行、选没选中都一样，也可以从空白处开始）；
+                    // 在某一项上按下往左右拖，是把它（它是选中的就是全部选中的项）拖到资源管理器。
+                    // 整块列表的鼠标都由下面这个 TouchArea 处理，它在列表下面：列表本身不处理鼠标按下，
+                    // 滚轮会穿过它交给列表。
                     Rectangle {
                         clip: true;
 
@@ -159,7 +160,7 @@ export component BrowserWindow inherits ThemedWindow {
                             property <bool> shift;
                             // 这次按下已经拖出去了：松开前不再框选
                             property <bool> out;
-                            // 按在一行原本选中的项上：框还没离开这一行时不动选择（可能是要往旁边拖出去）
+                            // 按在一行原本选中的项上：框还没离开这一行时先不动选择
                             property <bool> on-selected;
                             // 上一次交给 Rust 的范围，没变就不再发
                             property <int> sent-from: -1;
@@ -224,15 +225,17 @@ export component BrowserWindow inherits ThemedWindow {
                                 if (!self.pressed || self.out) {
                                     return;
                                 }
-                                // 拖出列表左右两边：拖到资源管理器
-                                if (!root.busy && (self.mouse-x < -8px || self.mouse-x > parent.width + 8px)) {
-                                    self.out = true;
-                                    self.selecting = false;
-                                    root.drag-out(root.row-at(self.start-y));
-                                    return;
-                                }
+                                // 刚开始拖时看方向：在某一项上明显往左右拖是拖到资源管理器，其他都是框选
                                 if (!self.selecting
-                                    && (abs(self.mouse-x - self.start-x) > 4px || abs(self.cur-y - self.start-y) > 4px)) {
+                                    && (abs(self.mouse-x - self.start-x) > 6px || abs(self.cur-y - self.start-y) > 6px)) {
+                                    let i = root.row-at(self.start-y);
+                                    if (i >= 0 && abs(self.mouse-x - self.start-x) > 2 * abs(self.cur-y - self.start-y)) {
+                                        self.out = true;
+                                        if (!root.busy) {
+                                            root.drag-out(i);
+                                        }
+                                        return;
+                                    }
                                     self.selecting = true;
                                     root.band-start(self.ctrl);
                                 }
