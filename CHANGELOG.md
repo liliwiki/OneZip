@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Drag to select in the browse window: press on an item that isn't selected (or on the empty area below the rows) and drag to draw a selection box; every item it touches is selected. Hold Ctrl to toggle the boxed items on top of the current selection. Dragging past the top or bottom edge scrolls the list. To drag items out to File Explorer, drag from an item that is already selected.
+- Drag to select in the browse window: press anywhere in the list (on any item, selected or not, or on the empty area) and drag to draw a selection box; every item it touches is selected. Hold Ctrl to toggle the boxed items on top of the current selection. Dragging past the top or bottom edge scrolls the list. To drag items out to File Explorer, keep dragging past the left or right edge of the list: the selected items go with the mouse (when the drag started on an item that was already selected, the items selected before the drag go).
 
 ## [0.3.2] - 2026-12-05
 

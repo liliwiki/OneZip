@@ -36,8 +36,6 @@ export component BrowserWindow inherits ThemedWindow {
     // 在某一行上松开（没有拖动）
     callback row-clicked(int);
     callback row-opened(int);
-    // 从某一行开始拖动
-    callback drag-out(int);
     callback extract-selected();
     callback extract-all();
     callback enter-password();
@@ -46,6 +44,11 @@ export component BrowserWindow inherits ThemedWindow {
     // （从框开始那头的行到另一头的行，都是 -1 表示框里没有行）
     callback band-start(bool);
     callback band-select(int, int);
+    // 列表里按下鼠标（先于别的回调；记下这时的选择）
+    callback list-pressed();
+    // 拖出列表左右两边：把选中的项拖到资源管理器。参数是按下的那一行（-1：空白处）：
+    // 它按下前就是选中的，就拖按下前选中的那些
+    callback drag-out(int);
     // 在空白处按下
     callback clear-selection();
 
@@ -139,9 +142,9 @@ export component BrowserWindow inherits ThemedWindow {
                             Text { text: @tr("修改时间"); width: 140px; vertical-alignment: center; font-weight: 600; }
                         }
                     }
-                    // 行和框选。从没选中的项上（或下面的空白处）按下拖动是框选；从选中的项上按下拖动是把
-                    // 选中的项拖到资源管理器。框选的那块 TouchArea 放在列表下面：选中的行上有自己的
-                    // TouchArea，先拿到事件；列表本身不处理鼠标按下（滚轮也会穿过框选层交给列表）。
+                    // 行和框选：在列表里按下拖动总是框选（从哪一行、选没选中都一样）；拖出列表左右两边，
+                    // 就把选中的项拖到资源管理器。整块列表的鼠标都由下面这个 TouchArea 处理，它在列表下面：
+                    // 列表本身不处理鼠标按下，滚轮会穿过它交给列表。
                     Rectangle {
                         clip: true;
 
@@ -154,6 +157,8 @@ export component BrowserWindow inherits ThemedWindow {
                             property <bool> selecting;
                             property <bool> ctrl;
                             property <bool> shift;
+                            // 这次按下已经拖出去了：松开前不再框选
+                            property <bool> out;
                             // 上一次交给 Rust 的范围，没变就不再发
                             property <int> sent-from: -1;
                             property <int> sent-to: -1;
@@ -193,7 +198,10 @@ export component BrowserWindow inherits ThemedWindow {
                                     self.shift = e.modifiers.shift;
                                     self.sent-from = -1;
                                     self.sent-to = -1;
-                                    // 不按 ctrl、shift 时一按下就只选它（空白处：全不选），像资源管理器
+                                    self.out = false;
+                                    root.list-pressed();
+                                    // 不按 ctrl、shift 时：按在没选中的行上马上只选它，按在选中的行上等松开再说
+                                    // （可能要把选中的几项一起拖出去），按在空白处全不选
                                     if (!self.ctrl && !self.shift) {
                                         let i = root.row-at(self.start-y);
                                         if (i >= 0) {
@@ -208,7 +216,14 @@ export component BrowserWindow inherits ThemedWindow {
                                 }
                             }
                             moved => {
-                                if (!self.pressed) {
+                                if (!self.pressed || self.out) {
+                                    return;
+                                }
+                                // 拖出列表左右两边：拖到资源管理器
+                                if (!root.busy && (self.mouse-x < -8px || self.mouse-x > parent.width + 8px)) {
+                                    self.out = true;
+                                    self.selecting = false;
+                                    root.drag-out(root.row-at(self.start-y));
                                     return;
                                 }
                                 if (!self.selecting
@@ -221,12 +236,15 @@ export component BrowserWindow inherits ThemedWindow {
                                 }
                             }
                             clicked => {
-                                // 按着 ctrl、shift 点一下：加选、反选、选一段
-                                if (!self.selecting && (self.ctrl || self.shift)) {
-                                    let i = root.row-at(self.start-y);
-                                    if (i >= 0) {
-                                        root.row-pressed(i, self.ctrl, self.shift);
-                                    }
+                                let i = root.row-at(self.start-y);
+                                if (self.selecting || self.out || i < 0) {
+                                    return;
+                                }
+                                if (self.ctrl || self.shift) {
+                                    // 按着 ctrl、shift 点一下：加选、反选、选一段
+                                    root.row-pressed(i, self.ctrl, self.shift);
+                                } else {
+                                    root.row-clicked(i);
                                 }
                             }
                             double-clicked => {
@@ -287,30 +305,6 @@ export component BrowserWindow inherits ThemedWindow {
                                         vertical-alignment: center;
                                         color: row.selected ? Palette.selection-foreground : Palette.foreground;
                                     }
-                                }
-                                // 选中的行：在这里按下是（可能要）拖到资源管理器
-                                if row.selected: TouchArea {
-                                    property <bool> dragged;
-                                    pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                            self.dragged = false;
-                                            keys.focus();
-                                            root.row-pressed(i, e.modifiers.control, e.modifiers.shift);
-                                        }
-                                    }
-                                    moved => {
-                                        if (self.pressed && !self.dragged && !root.busy
-                                            && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
-                                            self.dragged = true;
-                                            root.drag-out(i);
-                                        }
-                                    }
-                                    clicked => {
-                                        if (!self.dragged) {
-                                            root.row-clicked(i);
-                                        }
-                                    }
-                                    double-clicked => { root.row-opened(i); }
                                 }
                             }
                         }
