@@ -8,7 +8,7 @@
 
 use onezip_i18n::t;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -17,9 +17,9 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 use onezip_core::browse::{self, Item, PickRequest};
-use onezip_core::{Conflict, ExtractRequest, Placement, Source, human};
+use onezip_core::{Conflict, ExtractRequest, Placement, Source};
 use onezip_settings::passwords;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use super::common::{background, error, file_dialog, stem};
 use super::{App, Themed, progress, requests};
@@ -53,11 +53,17 @@ pub(crate) struct Browser {
     anchor: Cell<Option<usize>>,
     /// 按下时已经选中、没按 ctrl/shift 的那一行：松开时（没拖动）才改成只选它。
     pending: Cell<Option<usize>>,
+    /// 框选开始前的选择（按着 ctrl、shift 框选时在它上面反选、加选；都不按时是空的）。
+    band_base: RefCell<BTreeSet<usize>>,
+    /// 这次框选是反选（按着 ctrl）。
+    band_invert: Cell<bool>,
     password_dialog: RefCell<Option<PasswordDialog>>,
     /// 列表的数据。只换选中状态时原地改，不整个换掉（整个换掉会重建每一行，双击就丢了）。
     rows: Rc<VecModel<BrowseRow>>,
     /// 列表里现在显示的是哪个文件夹。
     shown: RefCell<Option<String>>,
+    /// 按扩展名记下的类型名和小图标（问一次系统就够了）。
+    kinds: RefCell<HashMap<String, (SharedString, Image)>>,
 }
 
 /// 打开浏览窗口；这个压缩包已经开着就提到最前。
@@ -80,9 +86,12 @@ pub(super) fn open(app: &Rc<App>, archive: PathBuf) {
         selected: RefCell::new(BTreeSet::new()),
         anchor: Cell::new(None),
         pending: Cell::new(None),
+        band_base: RefCell::new(BTreeSet::new()),
+        band_invert: Cell::new(false),
         password_dialog: RefCell::new(None),
         rows: Rc::new(VecModel::default()),
         shown: RefCell::new(None),
+        kinds: RefCell::new(HashMap::new()),
     });
     b.window.set_rows(ModelRc::from(b.rows.clone()));
     wire(&b);
@@ -152,6 +161,29 @@ fn wire(b: &Rc<Browser>) {
         show(&b);
     });
     let me = Rc::downgrade(b);
+    w.on_band_start(move |ctrl, shift| {
+        let Some(b) = me.upgrade() else { return };
+        b.pending.set(None);
+        *b.band_base.borrow_mut() = if ctrl || shift { b.selected.borrow().clone() } else { BTreeSet::new() };
+        b.band_invert.set(ctrl);
+    });
+    let me = Rc::downgrade(b);
+    w.on_band_select(move |from, to| {
+        let Some(b) = me.upgrade() else { return };
+        let range = (from >= 0 && to >= 0).then_some((from as usize, to as usize));
+        *b.selected.borrow_mut() = band_selection(&b.band_base.borrow(), range, b.band_invert.get());
+        if let Some((from, _)) = range {
+            b.anchor.set(Some(from));
+        }
+        show(&b);
+    });
+    w.on_clear_selection(with(|b| {
+        b.selected.borrow_mut().clear();
+        b.anchor.set(None);
+        b.pending.set(None);
+        show(b);
+    }));
+    let me = Rc::downgrade(b);
     w.on_row_clicked(move |i| {
         let Some(b) = me.upgrade() else { return };
         if b.pending.take() == Some(i as usize) {
@@ -172,10 +204,12 @@ fn wire(b: &Rc<Browser>) {
     let me = Rc::downgrade(b);
     w.on_drag_out(move |i| {
         let Some(b) = me.upgrade() else { return };
+        let i = i as usize;
         b.pending.set(None);
-        if !b.selected.borrow().contains(&(i as usize)) {
-            *b.selected.borrow_mut() = BTreeSet::from([i as usize]);
-            b.anchor.set(Some(i as usize));
+        // 拖的是没选中的一项：先只选它（和资源管理器一样）
+        if !b.selected.borrow().contains(&i) {
+            *b.selected.borrow_mut() = BTreeSet::from([i]);
+            b.anchor.set(Some(i));
             show(&b);
         }
         drag_out(&b);
@@ -306,6 +340,14 @@ fn natural(s: &str) -> Vec<(u8, u128, String)> {
     out
 }
 
+/// 框选后的选择：框到的行（`from` 到 `to`，哪头在前都行）加到 `base` 上；`invert`（按着 ctrl）时
+/// 是在 `base` 上反选（和 Windows 的列表控件一样）。
+fn band_selection(base: &BTreeSet<usize>, range: Option<(usize, usize)>, invert: bool) -> BTreeSet<usize> {
+    let Some((a, b)) = range else { return base.clone() };
+    let band: BTreeSet<usize> = (a.min(b)..=a.max(b)).collect();
+    if invert { base.symmetric_difference(&band).copied().collect() } else { base.union(&band).copied().collect() }
+}
+
 fn node(b: &Browser, i: usize) -> Option<Node> {
     b.tree.borrow().get(&*b.cwd.borrow())?.get(i).cloned()
 }
@@ -332,12 +374,17 @@ fn show(b: &Browser) {
         let rows: Vec<BrowseRow> = list
             .iter()
             .enumerate()
-            .map(|(i, n)| BrowseRow {
-                name: n.name.as_str().into(),
-                size: if n.is_dir { SharedString::new() } else { human(n.size).into() },
-                modified: n.modified.map(win::local_time).unwrap_or_default().into(),
-                is_dir: n.is_dir,
-                selected: sel.contains(&i),
+            .map(|(i, n)| {
+                let (kind, icon) = kind_of(b, n);
+                BrowseRow {
+                    name: n.name.as_str().into(),
+                    kind,
+                    size: if n.is_dir { SharedString::new() } else { win::shell::kb_size(n.size).into() },
+                    modified: n.modified.map(win::local_time).unwrap_or_default().into(),
+                    is_dir: n.is_dir,
+                    selected: sel.contains(&i),
+                    icon,
+                }
             })
             .collect();
         b.rows.set_vec(rows);
@@ -361,23 +408,37 @@ fn show(b: &Browser) {
     }
     w.set_location(location.into());
     w.set_selected_count(sel.len() as i32);
-    let (dirs, files) = (list.iter().filter(|n| n.is_dir).count(), list.iter().filter(|n| !n.is_dir).count());
-    let status = if sel.is_empty() {
-        let size: u64 = list.iter().map(|n| total(&tree, n)).sum();
-        t!("{} 个文件夹，{} 个文件（共 {}）", dirs, files, human(size))
+    // 和资源管理器的状态栏一样："61 个项目"；有选中的项时再加"已选择 2 个项目"，选中的都是文件时再加总大小
+    let picked: Vec<&Node> = sel.iter().filter_map(|&i| list.get(i)).collect();
+    let status = if picked.is_empty() {
+        t!("{} 个项目", list.len())
+    } else if picked.iter().any(|n| n.is_dir) {
+        t!("{} 个项目  |  已选择 {} 个项目", list.len(), picked.len())
     } else {
-        let size: u64 = sel.iter().filter_map(|&i| list.get(i)).map(|n| total(&tree, n)).sum();
-        t!("已选中 {} 项（{}）· 可以直接拖到资源管理器", sel.len(), human(size))
+        let size: u64 = picked.iter().map(|n| n.size).sum();
+        t!("{} 个项目  |  已选择 {} 个项目  {}", list.len(), picked.len(), win::shell::byte_size(size))
     };
     w.set_status(status.into());
 }
 
-/// 一项的大小；文件夹是里面全部文件加起来。
-fn total(tree: &BTreeMap<String, Vec<Node>>, n: &Node) -> u64 {
-    if !n.is_dir {
-        return n.size;
+/// 一项的类型名和小图标，按扩展名问系统（和资源管理器一样）；问过的记下来。
+fn kind_of(b: &Browser, n: &Node) -> (SharedString, Image) {
+    let key = if n.is_dir {
+        "/".to_string()
+    } else {
+        n.name.rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_lowercase())
+    };
+    if let Some(k) = b.kinds.borrow().get(&key) {
+        return k.clone();
     }
-    tree.get(&n.path).map_or(0, |list| list.iter().map(|c| total(tree, c)).sum())
+    // 系统只看扩展名，给一个带这个扩展名的名字就行
+    let probe = if n.is_dir || key.is_empty() { n.name.clone() } else { format!("file.{key}") };
+    let kind: SharedString = win::shell::type_name(&probe, n.is_dir).unwrap_or_default().into();
+    let icon = win::shell::small_icon(&probe, n.is_dir)
+        .map(|(w, h, px)| Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&px, w, h)))
+        .unwrap_or_default();
+    b.kinds.borrow_mut().insert(key, (kind.clone(), icon.clone()));
+    (kind, icon)
 }
 
 /// 选中的项在压缩包里的路径。
@@ -671,5 +732,18 @@ mod tests {
         assert_eq!(names("a"), ["b", "file2.txt", "file10.txt"]);
         assert_eq!(names("a/b"), ["c.txt"]);
         assert!(t[""][0].is_dir);
+    }
+
+    #[test]
+    fn band_selects_range_adds_with_shift_and_toggles_with_ctrl() {
+        let none = BTreeSet::new();
+        assert_eq!(band_selection(&none, Some((5, 2)), false), BTreeSet::from([2, 3, 4, 5]));
+        assert_eq!(band_selection(&none, None, false), none);
+        let base = BTreeSet::from([0, 3, 9]);
+        // shift：加到原有选择上
+        assert_eq!(band_selection(&base, Some((2, 4)), false), BTreeSet::from([0, 2, 3, 4, 9]));
+        // ctrl：反选
+        assert_eq!(band_selection(&base, Some((2, 4)), true), BTreeSet::from([0, 2, 4, 9]));
+        assert_eq!(band_selection(&base, None, true), base);
     }
 }
