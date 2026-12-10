@@ -40,18 +40,22 @@ export component BrowserWindow inherits ThemedWindow {
     callback extract-all();
     callback enter-password();
     callback select-all();
-    // 框选：开始（ctrl 是否按着：按着时框到的行在原有选择上反选）；框到的行变了
-    // （从框开始那头的行到另一头的行，都是 -1 表示框里没有行）
-    callback band-start(bool);
+    // 框选：开始（ctrl、shift 是否按着：ctrl 时框到的行在原有选择上反选，shift 时加到原有选择上，
+    // 都没按时换成框到的行）；框到的行变了（从框开始那头的行到另一头的行，都是 -1 表示框里没有行）
+    callback band-start(bool, bool);
     callback band-select(int, int);
-    // 从某一项上开始拖：拖到资源管理器（它没选中时先只选它）
+    // 从某一行上开始拖：拖到资源管理器（它没选中时先只选它）
     callback drag-out(int);
-    // 在空白处按下
+    // 在空白处按下（没按 ctrl、shift）
     callback clear-selection();
 
-    // 名称列的宽度。像资源管理器一样各列是固定宽度，不撑满整行：最右边一列右边留出空白，
-    // 从那里（或最后一项下面的空白）拖是框选。
+    // 列表的布局照资源管理器的"详细信息"视图：每行前面留 14px 空隙，一行从图标前一点到最后一列为止，
+    // 各列固定宽度、不撑满，最后一列右边是空白。行以外的地方（行前的空隙、最后一列右边、最后一行下面）
+    // 都是空白：从空白处拖是框选；行上任何地方都属于这一项，从行上拖是把选中的项拖出去。
+    property <length> gap: 14px;
     property <length> name-width: clamp(root.width - 560px, 160px, 360px);
+    // 一行的宽度：图标前 4px、图标 18px、8px、名称、12px、大小 90px、12px、修改时间 140px、右边 6px
+    property <length> row-width: 4px + 18px + 8px + root.name-width + 12px + 90px + 12px + 140px + 6px;
 
     // 内容里纵坐标 y 处是第几行；不在任何一行上时是 -1
     pure function row-at(y: length) -> int {
@@ -130,33 +134,29 @@ export component BrowserWindow inherits ThemedWindow {
                 }
 
                 if root.message == "": VerticalLayout {
-                    // 表头
+                    // 表头（各列和下面的行对齐）
                     Rectangle {
                         height: 30px;
                         background: Palette.alternate-background;
                         HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
+                            padding-left: root.gap + 4px;
                             spacing: 12px;
-                            Text { text: @tr("名称"); width: 18px + 12px + root.name-width; vertical-alignment: center; font-weight: 600; }
+                            Text { text: @tr("名称"); width: 18px + 8px + root.name-width; vertical-alignment: center; font-weight: 600; }
                             Text { text: @tr("大小"); width: 90px; horizontal-alignment: right; vertical-alignment: center; font-weight: 600; }
                             Text { text: @tr("修改时间"); width: 140px; vertical-alignment: center; font-weight: 600; }
                             Rectangle { horizontal-stretch: 1; }
                         }
                     }
-                    // 行和框选，规则和资源管理器的"详细信息"视图一样：
-                    // - 在一项的图标、名字上按下拖动，是把它拖到资源管理器（没选中的先只选它）；
-                    //   已选中的行整行都能拖，拖的是全部选中的项。
-                    // - 从空白处按下拖动是框选：没选中的行里名字以外的地方、最右边一列右边、最后一项下面。
-                    // 空白处的鼠标由下面这个 TouchArea 处理，它在列表下面：行上的 TouchArea 先拿到事件，
-                    // 列表本身不处理鼠标按下，滚轮会穿过它交给列表。它不随行回收，框选时滚动也不丢。
+                    // 行上的鼠标由每行自己的 TouchArea 处理；空白处的由下面这个 TouchArea 处理。它在列表下面，
+                    // 列表本身不处理鼠标按下，按在空白处时事件会落到它上面；滚轮会穿过它交给列表。
+                    // 它不随行回收，框选时滚动也不会丢。
                     Rectangle {
                         clip: true;
 
                         band := TouchArea {
                             // 列表滚动条那一条留给滚动条
                             width: parent.width - (lv.content-height > lv.visible-height ? 14px : 0px);
-                            // 按下的位置（内容坐标：不随滚动变）、是否已经拖成框选
+                            // 按下的位置（纵坐标是内容坐标，不随滚动变）、是否已经拖成框选
                             property <length> start-x;
                             property <length> start-y;
                             property <bool> selecting;
@@ -165,26 +165,30 @@ export component BrowserWindow inherits ThemedWindow {
                             // 上一次交给 Rust 的范围，没变就不再发
                             property <int> sent-from: -1;
                             property <int> sent-to: -1;
-                            // 鼠标下面的行（-1：不在任何一行上）
-                            out property <int> hover-row: self.has-hover ? root.row-at(self.mouse-y - lv.content-y) : -1;
                             property <length> cur-y: self.mouse-y - lv.content-y;
 
+                            // 框碰到的行：横向要和行（gap 到 gap + row-width）有重叠，纵向按行高算
                             function update-band() {
+                                let left = min(self.start-x, self.mouse-x);
+                                let right = max(self.start-x, self.mouse-x);
                                 let lo = min(self.start-y, self.cur-y);
                                 let hi = max(self.start-y, self.cur-y);
-                                let from = root.row-at(self.start-y) >= 0 ? root.row-at(self.start-y)
-                                    : self.start-y < 0 ? 0 : root.rows.length - 1;
+                                let across = right >= root.gap && left <= root.gap + root.row-width;
                                 let first = max(0, floor(lo / 28px));
                                 let last = min(root.rows.length - 1, floor(hi / 28px));
-                                let to = first > last ? -1 : self.cur-y < self.start-y ? first : last;
-                                if (first > last) {
+                                if (!across || first > last) {
                                     // 框里没有行
                                     if (self.sent-to != -1 || self.sent-from != -1) {
                                         self.sent-from = -1;
                                         self.sent-to = -1;
                                         root.band-select(-1, -1);
                                     }
-                                } else if (from != self.sent-from || to != self.sent-to) {
+                                    return;
+                                }
+                                // 框开始那头的行、另一头的行
+                                let from = self.cur-y < self.start-y ? last : first;
+                                let to = self.cur-y < self.start-y ? first : last;
+                                if (from != self.sent-from || to != self.sent-to) {
                                     self.sent-from = from;
                                     self.sent-to = to;
                                     root.band-select(from, to);
@@ -201,15 +205,9 @@ export component BrowserWindow inherits ThemedWindow {
                                     self.shift = e.modifiers.shift;
                                     self.sent-from = -1;
                                     self.sent-to = -1;
-                                    // 不按 ctrl、shift：按在一行的空白处就只选这一行（整行选中），
-                                    // 按在列表的空白处就全不选
+                                    // 按在空白处：没按 ctrl、shift 时马上全不选
                                     if (!self.ctrl && !self.shift) {
-                                        let i = root.row-at(self.start-y);
-                                        if (i >= 0) {
-                                            root.row-pressed(i, false, false);
-                                        } else {
-                                            root.clear-selection();
-                                        }
+                                        root.clear-selection();
                                     }
                                 }
                                 if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
@@ -220,28 +218,14 @@ export component BrowserWindow inherits ThemedWindow {
                                 if (!self.pressed) {
                                     return;
                                 }
+                                // 移动超过 4px 才算拖（Windows 默认的拖动距离）
                                 if (!self.selecting
                                     && (abs(self.mouse-x - self.start-x) > 4px || abs(self.cur-y - self.start-y) > 4px)) {
                                     self.selecting = true;
-                                    root.band-start(self.ctrl);
+                                    root.band-start(self.ctrl, self.shift);
                                 }
                                 if (self.selecting) {
                                     self.update-band();
-                                }
-                            }
-                            clicked => {
-                                // 按着 ctrl、shift 点一下：加选、反选、选一段
-                                if (!self.selecting && (self.ctrl || self.shift)) {
-                                    let i = root.row-at(self.start-y);
-                                    if (i >= 0) {
-                                        root.row-pressed(i, self.ctrl, self.shift);
-                                    }
-                                }
-                            }
-                            double-clicked => {
-                                let i = root.row-at(self.start-y);
-                                if (i >= 0) {
-                                    root.row-opened(i);
                                 }
                             }
 
@@ -262,67 +246,74 @@ export component BrowserWindow inherits ThemedWindow {
                         lv := ListView {
                             for row[i] in root.rows: Rectangle {
                                 height: 28px;
-                                background: row.selected ? Palette.selection-background
-                                    : (ta.has-hover || band.hover-row == i) ? Palette.alternate-background : transparent;
-                                HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 12px;
-                                    spacing: 12px;
-                                    Text {
-                                        text: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
-                                        font-family: "Segoe Fluent Icons";
-                                        font-size: 16px;
-                                        width: 18px;
-                                        vertical-alignment: center;
-                                        color: row.is-dir ? #e8a33d : row.selected ? Palette.selection-foreground : Palette.foreground;
-                                    }
-                                    name := Text {
-                                        text: row.name;
-                                        width: root.name-width;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                    }
-                                    Text {
-                                        text: row.size;
-                                        width: 90px;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                        color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                    }
-                                    Text {
-                                        text: row.modified;
-                                        width: 140px;
-                                        vertical-alignment: center;
-                                        color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-                                // 这一项本身：没选中时只是图标和名字，选中后是整行。在这里按下是选中、拖出这一项
-                                ta := TouchArea {
-                                    x: row.selected ? 0px : 8px;
-                                    width: row.selected ? parent.width : name.x + min(name.preferred-width, name.width) + 4px - self.x;
-                                    property <bool> dragged;
-                                    pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                            self.dragged = false;
-                                            keys.focus();
-                                            root.row-pressed(i, e.modifiers.control, e.modifiers.shift);
+                                // 一行：前面空出 gap，只到最后一列为止
+                                Rectangle {
+                                    x: root.gap;
+                                    width: root.row-width;
+                                    border-radius: 4px;
+                                    background: row.selected ? Palette.selection-background
+                                        : ta.has-hover ? Palette.alternate-background : transparent;
+                                    HorizontalLayout {
+                                        padding-left: 4px;
+                                        padding-right: 6px;
+                                        spacing: 12px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
+                                                font-family: "Segoe Fluent Icons";
+                                                font-size: 16px;
+                                                width: 18px;
+                                                vertical-alignment: center;
+                                                color: row.is-dir ? #e8a33d : row.selected ? Palette.selection-foreground : Palette.foreground;
+                                            }
+                                            Text {
+                                                text: row.name;
+                                                width: root.name-width;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                                color: row.selected ? Palette.selection-foreground : Palette.foreground;
+                                            }
+                                        }
+                                        Text {
+                                            text: row.size;
+                                            width: 90px;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                            color: row.selected ? Palette.selection-foreground : Palette.foreground;
+                                        }
+                                        Text {
+                                            text: row.modified;
+                                            width: 140px;
+                                            vertical-alignment: center;
+                                            color: row.selected ? Palette.selection-foreground : Palette.foreground;
                                         }
                                     }
-                                    moved => {
-                                        if (self.pressed && !self.dragged && !root.busy
-                                            && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
-                                            self.dragged = true;
-                                            root.drag-out(i);
+                                    // 整行都属于这一项：按下是选中（没选中的马上只选它，选中的等松开再说），
+                                    // 拖动是把选中的项拖到资源管理器，双击是打开
+                                    ta := TouchArea {
+                                        property <bool> dragged;
+                                        pointer-event(e) => {
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                                self.dragged = false;
+                                                keys.focus();
+                                                root.row-pressed(i, e.modifiers.control, e.modifiers.shift);
+                                            }
                                         }
-                                    }
-                                    clicked => {
-                                        if (!self.dragged) {
-                                            root.row-clicked(i);
+                                        moved => {
+                                            if (self.pressed && !self.dragged && !root.busy
+                                                && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                                                self.dragged = true;
+                                                root.drag-out(i);
+                                            }
                                         }
+                                        clicked => {
+                                            if (!self.dragged) {
+                                                root.row-clicked(i);
+                                            }
+                                        }
+                                        double-clicked => { root.row-opened(i); }
                                     }
-                                    double-clicked => { root.row-opened(i); }
                                 }
                             }
                         }

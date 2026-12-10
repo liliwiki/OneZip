@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Drag to select in the browse window, following File Explorer's details view: drag from empty space (the part of a row outside the name, the area to the right of the last column, or below the last item) to draw a selection box over several items; hold Ctrl to toggle the boxed items on top of the current selection; dragging past the top or bottom edge scrolls the list. Dragging from an item's icon or name still drags it out to File Explorer, and a selected row can be dragged out from anywhere on it, taking all selected items. The columns now have fixed widths instead of filling the row, so the empty space on the right is easy to find.
+- Drag to select in the browse window, with the same rules as File Explorer's details view (taken from Wine's list view control and the Files app): each row starts after a small gap on the left and ends at the last column. Dragging from empty space (the gap before the rows, the space right of the last column, or below the last item) draws a selection box over the rows it touches; Ctrl+box toggles them, Shift+box adds them, and dragging past the top or bottom edge scrolls the list. Pressing anywhere on a row selects it, and dragging a row drags the selected items out to File Explorer.
 
 ## [0.3.2] - 2026-12-05
 
