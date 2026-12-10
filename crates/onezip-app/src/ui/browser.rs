@@ -53,6 +53,8 @@ pub(crate) struct Browser {
     anchor: Cell<Option<usize>>,
     /// 按下时已经选中、没按 ctrl/shift 的那一行：松开时（没拖动）才改成只选它。
     pending: Cell<Option<usize>>,
+    /// 框选开始前的选择（按着 ctrl 框选时在它上面反选；不按时是空的）。
+    band_base: RefCell<BTreeSet<usize>>,
     password_dialog: RefCell<Option<PasswordDialog>>,
     /// 列表的数据。只换选中状态时原地改，不整个换掉（整个换掉会重建每一行，双击就丢了）。
     rows: Rc<VecModel<BrowseRow>>,
@@ -80,6 +82,7 @@ pub(super) fn open(app: &Rc<App>, archive: PathBuf) {
         selected: RefCell::new(BTreeSet::new()),
         anchor: Cell::new(None),
         pending: Cell::new(None),
+        band_base: RefCell::new(BTreeSet::new()),
         password_dialog: RefCell::new(None),
         rows: Rc::new(VecModel::default()),
         shown: RefCell::new(None),
@@ -151,6 +154,28 @@ fn wire(b: &Rc<Browser>) {
         }
         show(&b);
     });
+    let me = Rc::downgrade(b);
+    w.on_band_start(move |ctrl| {
+        let Some(b) = me.upgrade() else { return };
+        b.pending.set(None);
+        *b.band_base.borrow_mut() = if ctrl { b.selected.borrow().clone() } else { BTreeSet::new() };
+    });
+    let me = Rc::downgrade(b);
+    w.on_band_select(move |from, to| {
+        let Some(b) = me.upgrade() else { return };
+        let range = (from >= 0 && to >= 0).then_some((from as usize, to as usize));
+        *b.selected.borrow_mut() = band_selection(&b.band_base.borrow(), range);
+        if let Some((from, _)) = range {
+            b.anchor.set(Some(from));
+        }
+        show(&b);
+    });
+    w.on_clear_selection(with(|b| {
+        b.selected.borrow_mut().clear();
+        b.anchor.set(None);
+        b.pending.set(None);
+        show(b);
+    }));
     let me = Rc::downgrade(b);
     w.on_row_clicked(move |i| {
         let Some(b) = me.upgrade() else { return };
@@ -304,6 +329,13 @@ fn natural(s: &str) -> Vec<(u8, u128, String)> {
         }
     }
     out
+}
+
+/// 框选后的选择：框到的行（`from` 到 `to`，哪头在前都行）在 `base` 上反选。
+fn band_selection(base: &BTreeSet<usize>, range: Option<(usize, usize)>) -> BTreeSet<usize> {
+    let Some((a, b)) = range else { return base.clone() };
+    let band: BTreeSet<usize> = (a.min(b)..=a.max(b)).collect();
+    base.symmetric_difference(&band).copied().collect()
 }
 
 fn node(b: &Browser, i: usize) -> Option<Node> {
@@ -671,5 +703,15 @@ mod tests {
         assert_eq!(names("a"), ["b", "file2.txt", "file10.txt"]);
         assert_eq!(names("a/b"), ["c.txt"]);
         assert!(t[""][0].is_dir);
+    }
+
+    #[test]
+    fn band_selects_range_and_toggles_with_ctrl() {
+        let none = BTreeSet::new();
+        assert_eq!(band_selection(&none, Some((5, 2))), BTreeSet::from([2, 3, 4, 5]));
+        assert_eq!(band_selection(&none, None), none);
+        let base = BTreeSet::from([0, 3, 9]);
+        assert_eq!(band_selection(&base, Some((2, 4))), BTreeSet::from([0, 2, 4, 9]));
+        assert_eq!(band_selection(&base, None), base);
     }
 }

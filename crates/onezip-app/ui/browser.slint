@@ -42,6 +42,20 @@ export component BrowserWindow inherits ThemedWindow {
     callback extract-all();
     callback enter-password();
     callback select-all();
+    // 框选：开始（ctrl 是否按着：按着时框到的行在原有选择上反选）；框到的行变了
+    // （从框开始那头的行到另一头的行，都是 -1 表示框里没有行）
+    callback band-start(bool);
+    callback band-select(int, int);
+    // 在空白处点了一下
+    callback clear-selection();
+
+    // 内容里纵坐标 y 处是第几行；不在任何一行上时是 -1
+    pure function row-at(y: length) -> int {
+        if (y < 0px || y >= root.rows.length * 28px) {
+            return -1;
+        }
+        floor(y / 28px)
+    }
 
     forward-focus: keys;
     keys := FocusScope {
@@ -125,67 +139,184 @@ export component BrowserWindow inherits ThemedWindow {
                             Text { text: @tr("修改时间"); width: 140px; vertical-alignment: center; font-weight: 600; }
                         }
                     }
-                    ListView {
-                        for row[i] in root.rows: Rectangle {
-                            height: 28px;
-                            background: row.selected ? Palette.selection-background
-                                : ta.has-hover ? Palette.alternate-background : transparent;
-                            ta := TouchArea {
-                                property <bool> dragged;
-                                pointer-event(e) => {
-                                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                        self.dragged = false;
-                                        keys.focus();
-                                        root.row-pressed(i, e.modifiers.control, e.modifiers.shift);
+                    // 行和框选。在名称（图标和文字）上按下是选中、拖出这一项；在行的其他地方或下面的空白处
+                    // 按下拖动是框选（和资源管理器的详细信息视图一样）。框选的那块 TouchArea 放在列表下面：
+                    // 名称上的 TouchArea 先拿到事件，列表本身不处理鼠标按下（滚轮也会穿过框选层交给列表）。
+                    Rectangle {
+                        clip: true;
+
+                        band := TouchArea {
+                            // 列表滚动条那一条留给滚动条
+                            width: parent.width - (lv.content-height > lv.visible-height ? 14px : 0px);
+                            // 按下的位置（内容坐标：不随滚动变）、是否已经拖成框选
+                            property <length> start-x;
+                            property <length> start-y;
+                            property <bool> selecting;
+                            property <bool> ctrl;
+                            // 上一次交给 Rust 的范围，没变就不再发
+                            property <int> sent-from: -1;
+                            property <int> sent-to: -1;
+                            // 鼠标下面的行（-1：不在任何一行上）
+                            out property <int> hover-row: self.has-hover ? root.row-at(self.mouse-y - lv.content-y) : -1;
+                            property <length> cur-y: self.mouse-y - lv.content-y;
+
+                            function update-band() {
+                                let lo = min(self.start-y, self.cur-y);
+                                let hi = max(self.start-y, self.cur-y);
+                                let from = root.row-at(self.start-y) >= 0 ? root.row-at(self.start-y)
+                                    : self.start-y < 0 ? 0 : root.rows.length - 1;
+                                let first = max(0, floor(lo / 28px));
+                                let last = min(root.rows.length - 1, floor(hi / 28px));
+                                let to = first > last ? -1 : self.cur-y < self.start-y ? first : last;
+                                if (first > last) {
+                                    // 框里没有行
+                                    if (self.sent-to != -1 || self.sent-from != -1) {
+                                        self.sent-from = -1;
+                                        self.sent-to = -1;
+                                        root.band-select(-1, -1);
                                     }
+                                } else if (from != self.sent-from || to != self.sent-to) {
+                                    self.sent-from = from;
+                                    self.sent-to = to;
+                                    root.band-select(from, to);
                                 }
-                                moved => {
-                                    if (self.pressed && !self.dragged && !root.busy
-                                        && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
-                                        self.dragged = true;
-                                        root.drag-out(i);
-                                    }
+                            }
+
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                    keys.focus();
+                                    self.start-x = self.mouse-x;
+                                    self.start-y = self.mouse-y - lv.content-y;
+                                    self.selecting = false;
+                                    self.ctrl = e.modifiers.control;
+                                    self.sent-from = -1;
+                                    self.sent-to = -1;
                                 }
-                                clicked => {
-                                    if (!self.dragged) {
+                                if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                    self.selecting = false;
+                                }
+                            }
+                            moved => {
+                                if (!self.pressed) {
+                                    return;
+                                }
+                                if (!self.selecting
+                                    && (abs(self.mouse-x - self.start-x) > 4px || abs(self.cur-y - self.start-y) > 4px)) {
+                                    self.selecting = true;
+                                    root.band-start(self.ctrl);
+                                }
+                                if (self.selecting) {
+                                    self.update-band();
+                                }
+                            }
+                            clicked => {
+                                if (!self.selecting) {
+                                    let i = root.row-at(self.start-y);
+                                    if (i >= 0) {
+                                        root.row-pressed(i, self.ctrl, false);
                                         root.row-clicked(i);
+                                    } else if (!self.ctrl) {
+                                        root.clear-selection();
                                     }
                                 }
-                                double-clicked => { root.row-opened(i); }
                             }
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 12px;
-                                Text {
-                                    text: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
-                                    font-family: "Segoe Fluent Icons";
-                                    font-size: 16px;
-                                    width: 18px;
-                                    vertical-alignment: center;
-                                    color: row.is-dir ? #e8a33d : row.selected ? Palette.selection-foreground : Palette.foreground;
-                                }
-                                Text {
-                                    text: row.name;
-                                    horizontal-stretch: 1;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                }
-                                Text {
-                                    text: row.size;
-                                    width: 90px;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                    color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                }
-                                Text {
-                                    text: row.modified;
-                                    width: 140px;
-                                    vertical-alignment: center;
-                                    color: row.selected ? Palette.selection-foreground : Palette.foreground;
+                            double-clicked => {
+                                let i = root.row-at(self.start-y);
+                                if (i >= 0) {
+                                    root.row-opened(i);
                                 }
                             }
+
+                            // 框选时鼠标拖到列表上下边外面：自动滚动
+                            Timer {
+                                interval: 30ms;
+                                running: band.selecting && (band.mouse-y < 0 || band.mouse-y > lv.visible-height);
+                                triggered => {
+                                    // 离边越远滚得越快
+                                    let step = band.mouse-y < 0 ? max(-30px, min(-2px, band.mouse-y / 2))
+                                        : min(30px, max(2px, (band.mouse-y - lv.visible-height) / 2));
+                                    lv.content-y = max(min(0px, lv.visible-height - lv.content-height), min(0px, lv.content-y - step));
+                                    band.update-band();
+                                }
+                            }
+                        }
+
+                        lv := ListView {
+                            for row[i] in root.rows: Rectangle {
+                                height: 28px;
+                                background: row.selected ? Palette.selection-background
+                                    : (ta.has-hover || band.hover-row == i) ? Palette.alternate-background : transparent;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 12px;
+                                    Text {
+                                        text: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
+                                        font-family: "Segoe Fluent Icons";
+                                        font-size: 16px;
+                                        width: 18px;
+                                        vertical-alignment: center;
+                                        color: row.is-dir ? #e8a33d : row.selected ? Palette.selection-foreground : Palette.foreground;
+                                    }
+                                    name := Text {
+                                        text: row.name;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: row.selected ? Palette.selection-foreground : Palette.foreground;
+                                    }
+                                    Text {
+                                        text: row.size;
+                                        width: 90px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        color: row.selected ? Palette.selection-foreground : Palette.foreground;
+                                    }
+                                    Text {
+                                        text: row.modified;
+                                        width: 140px;
+                                        vertical-alignment: center;
+                                        color: row.selected ? Palette.selection-foreground : Palette.foreground;
+                                    }
+                                }
+                                // 只盖住图标和名称文字：在这里按下是选中、拖出这一项
+                                ta := TouchArea {
+                                    x: 8px;
+                                    width: name.x + min(name.preferred-width, name.width) + 4px - self.x;
+                                    property <bool> dragged;
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                            self.dragged = false;
+                                            keys.focus();
+                                            root.row-pressed(i, e.modifiers.control, e.modifiers.shift);
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed && !self.dragged && !root.busy
+                                            && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
+                                            self.dragged = true;
+                                            root.drag-out(i);
+                                        }
+                                    }
+                                    clicked => {
+                                        if (!self.dragged) {
+                                            root.row-clicked(i);
+                                        }
+                                    }
+                                    double-clicked => { root.row-opened(i); }
+                                }
+                            }
+                        }
+
+                        // 框
+                        if band.selecting: Rectangle {
+                            x: min(band.start-x, band.mouse-x);
+                            y: min(band.start-y, band.cur-y) + lv.content-y;
+                            width: abs(band.mouse-x - band.start-x);
+                            height: abs(band.cur-y - band.start-y);
+                            background: Palette.selection-background.with-alpha(0.15);
+                            border-width: 1px;
+                            border-color: Palette.selection-background.darker(0.4);
                         }
                     }
                 }

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Drag to select in the browse window: press anywhere in the list except on a name (the size or date columns, the space after a name, or the empty area below the rows) and drag to draw a selection box over several items, as in File Explorer. Hold Ctrl to toggle the boxed items on top of the current selection. Dragging past the top or bottom edge scrolls the list. Dragging from a name still drags the selected items out to File Explorer, and clicking the empty area clears the selection.
+
 ## [0.3.2] - 2026-12-05
 
 ### Added
