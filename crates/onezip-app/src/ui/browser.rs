@@ -8,7 +8,7 @@
 
 use onezip_i18n::t;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -17,9 +17,9 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 use onezip_core::browse::{self, Item, PickRequest};
-use onezip_core::{Conflict, ExtractRequest, Placement, Source, human};
+use onezip_core::{Conflict, ExtractRequest, Placement, Source};
 use onezip_settings::passwords;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use super::common::{background, error, file_dialog, stem};
 use super::{App, Themed, progress, requests};
@@ -62,6 +62,8 @@ pub(crate) struct Browser {
     rows: Rc<VecModel<BrowseRow>>,
     /// 列表里现在显示的是哪个文件夹。
     shown: RefCell<Option<String>>,
+    /// 按扩展名记下的类型名和小图标（问一次系统就够了）。
+    kinds: RefCell<HashMap<String, (SharedString, Image)>>,
 }
 
 /// 打开浏览窗口；这个压缩包已经开着就提到最前。
@@ -89,6 +91,7 @@ pub(super) fn open(app: &Rc<App>, archive: PathBuf) {
         password_dialog: RefCell::new(None),
         rows: Rc::new(VecModel::default()),
         shown: RefCell::new(None),
+        kinds: RefCell::new(HashMap::new()),
     });
     b.window.set_rows(ModelRc::from(b.rows.clone()));
     wire(&b);
@@ -371,12 +374,17 @@ fn show(b: &Browser) {
         let rows: Vec<BrowseRow> = list
             .iter()
             .enumerate()
-            .map(|(i, n)| BrowseRow {
-                name: n.name.as_str().into(),
-                size: if n.is_dir { SharedString::new() } else { human(n.size).into() },
-                modified: n.modified.map(win::local_time).unwrap_or_default().into(),
-                is_dir: n.is_dir,
-                selected: sel.contains(&i),
+            .map(|(i, n)| {
+                let (kind, icon) = kind_of(b, n);
+                BrowseRow {
+                    name: n.name.as_str().into(),
+                    kind,
+                    size: if n.is_dir { SharedString::new() } else { win::shell::kb_size(n.size).into() },
+                    modified: n.modified.map(win::local_time).unwrap_or_default().into(),
+                    is_dir: n.is_dir,
+                    selected: sel.contains(&i),
+                    icon,
+                }
             })
             .collect();
         b.rows.set_vec(rows);
@@ -400,23 +408,37 @@ fn show(b: &Browser) {
     }
     w.set_location(location.into());
     w.set_selected_count(sel.len() as i32);
-    let (dirs, files) = (list.iter().filter(|n| n.is_dir).count(), list.iter().filter(|n| !n.is_dir).count());
-    let status = if sel.is_empty() {
-        let size: u64 = list.iter().map(|n| total(&tree, n)).sum();
-        t!("{} 个文件夹，{} 个文件（共 {}）", dirs, files, human(size))
+    // 和资源管理器的状态栏一样："61 个项目"；有选中的项时再加"已选择 2 个项目"，选中的都是文件时再加总大小
+    let picked: Vec<&Node> = sel.iter().filter_map(|&i| list.get(i)).collect();
+    let status = if picked.is_empty() {
+        t!("{} 个项目", list.len())
+    } else if picked.iter().any(|n| n.is_dir) {
+        t!("{} 个项目  |  已选择 {} 个项目", list.len(), picked.len())
     } else {
-        let size: u64 = sel.iter().filter_map(|&i| list.get(i)).map(|n| total(&tree, n)).sum();
-        t!("已选中 {} 项（{}）· 可以直接拖到资源管理器", sel.len(), human(size))
+        let size: u64 = picked.iter().map(|n| n.size).sum();
+        t!("{} 个项目  |  已选择 {} 个项目  {}", list.len(), picked.len(), win::shell::byte_size(size))
     };
     w.set_status(status.into());
 }
 
-/// 一项的大小；文件夹是里面全部文件加起来。
-fn total(tree: &BTreeMap<String, Vec<Node>>, n: &Node) -> u64 {
-    if !n.is_dir {
-        return n.size;
+/// 一项的类型名和小图标，按扩展名问系统（和资源管理器一样）；问过的记下来。
+fn kind_of(b: &Browser, n: &Node) -> (SharedString, Image) {
+    let key = if n.is_dir {
+        "/".to_string()
+    } else {
+        n.name.rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_lowercase())
+    };
+    if let Some(k) = b.kinds.borrow().get(&key) {
+        return k.clone();
     }
-    tree.get(&n.path).map_or(0, |list| list.iter().map(|c| total(tree, c)).sum())
+    // 系统只看扩展名，给一个带这个扩展名的名字就行
+    let probe = if n.is_dir || key.is_empty() { n.name.clone() } else { format!("file.{key}") };
+    let kind: SharedString = win::shell::type_name(&probe, n.is_dir).unwrap_or_default().into();
+    let icon = win::shell::small_icon(&probe, n.is_dir)
+        .map(|(w, h, px)| Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&px, w, h)))
+        .unwrap_or_default();
+    b.kinds.borrow_mut().insert(key, (kind.clone(), icon.clone()));
+    (kind, icon)
 }
 
 /// 选中的项在压缩包里的路径。

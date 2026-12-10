@@ -120,6 +120,15 @@ msgstr "{} folders, {} files ({} in total)"
 msgid "已选中 {} 项（{}）· 可以直接拖到资源管理器"
 msgstr "{} selected ({}) · drag them into File Explorer"
 
+msgid "{} 个项目"
+msgstr "{} items"
+
+msgid "{} 个项目  |  已选择 {} 个项目"
+msgstr "{} items  |  {} items selected"
+
+msgid "{} 个项目  |  已选择 {} 个项目  {}"
+msgstr "{} items  |  {} items selected  {}"
+
 msgid "解压到哪个文件夹"
 msgstr "Extract to which folder"
 
@@ -420,6 +429,15 @@ msgstr "{} {} ({})"
 msgid "只支持 Windows"
 msgstr "Only available on Windows"
 
+msgid "文件夹"
+msgstr "File folder"
+
+msgid "{} 文件"
+msgstr "{} File"
+
+msgid "文件"
+msgstr "File"
+
 
 # crates/onezip-app/ui/browser.slint
 msgid "上一级"
@@ -436,6 +454,15 @@ msgstr "Size"
 
 msgid "修改时间"
 msgstr "Modified"
+
+msgid "修改日期"
+msgstr "Date modified"
+
+msgid "类型"
+msgstr "Type"
+
+msgid "此文件夹为空。"
+msgstr "This folder is empty."
 
 msgid "解压选中的项…"
 msgstr "Extract selected…"

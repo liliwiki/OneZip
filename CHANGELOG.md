@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Drag to select in the browse window, with the same rules as File Explorer's details view (taken from Wine's list view control and the Files app): each row starts after a small gap on the left and ends at the last column. Dragging from empty space (the gap before the rows, the space right of the last column, or below the last item) draws a selection box over the rows it touches; Ctrl+box toggles them, Shift+box adds them, and dragging past the top or bottom edge scrolls the list. Pressing anywhere on a row selects it, and dragging a row drags the selected items out to File Explorer.
 
+### Changed
+
+- The browse window's list looks like File Explorer's details view: the same columns and widths (Name, Date modified, Type, Size), a plain header with separators and a sort arrow, 24px rows with a 4px gap, the system's file icons and type names, dates in the system's short date and time format, sizes in KB like Explorer, Explorer's hover and selection colors in light and dark mode, "This folder is empty." in an empty folder, and a status bar like "61 items | 2 items selected 69 bytes".
+
 ## [0.3.2] - 2026-12-05
 
 ### Added

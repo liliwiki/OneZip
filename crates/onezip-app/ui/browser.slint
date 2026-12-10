@@ -5,10 +5,14 @@ import { ThemedWindow } from "theme.slint";
 
 export struct BrowseRow {
     name: string,
+    // 类型（如"文本文档"）、大小、修改日期，写法都和资源管理器一样
+    kind: string,
     size: string,
     modified: string,
     is-dir: bool,
     selected: bool,
+    // 系统给这种文件的小图标；拿不到时宽度是 0，改画一个字形图标
+    icon: image,
 }
 
 export component BrowserWindow inherits ThemedWindow {
@@ -49,21 +53,34 @@ export component BrowserWindow inherits ThemedWindow {
     // 在空白处按下（没按 ctrl、shift）
     callback clear-selection();
 
-    // 列表的布局照资源管理器的"详细信息"视图：每行前面留 14px 空隙，一行从图标前一点到最后一列为止，
-    // 各列固定宽度、不撑满，最后一列右边是空白。行以外的地方（行前的空隙、最后一列右边、最后一行下面）
-    // 都是空白：从空白处拖是框选；行上任何地方都属于这一项，从行上拖是把选中的项拖出去。
+    // 列表照资源管理器的"详细信息"视图（Windows 11，100% 缩放下量的）：
+    // - 列：名称 272px（从列表最左边算，含行前的空隙）、修改日期 144、类型 120、大小 80，固定宽度；
+    // - 每行前面空 14px，行从那里到最后一列结束前 4px（行宽 598），行高 24，行与行之间空 4px；
+    // - 行以外的地方（行前的空隙、行间的缝、最后一列右边、最后一行下面）都是空白：从空白处拖是框选；
+    //   行上任何地方都属于这一项，从行上拖是把选中的项拖出去。
     property <length> gap: 14px;
-    property <length> name-width: clamp(root.width - 560px, 160px, 360px);
-    // 一行的宽度：图标前 4px、图标 18px、8px、名称、12px、大小 90px、12px、修改时间 140px、右边 6px
-    property <length> row-width: 4px + 18px + 8px + root.name-width + 12px + 90px + 12px + 140px + 6px;
+    property <length> name-col: 272px;
+    property <length> date-col: 144px;
+    property <length> type-col: 120px;
+    property <length> size-col: 80px;
+    property <length> row-width: root.name-col + root.date-col + root.type-col + root.size-col - 4px - root.gap;
+    property <length> row-height: 24px;
+    property <length> pitch: 28px;
+    // 表头下面空 6px 才是第一行
+    property <length> list-top: 6px;
 
-    // 内容里纵坐标 y 处是第几行；不在任何一行上时是 -1
-    pure function row-at(y: length) -> int {
-        if (y < 0px || y >= root.rows.length * 28px) {
-            return -1;
-        }
-        floor(y / 28px)
-    }
+    // 颜色：资源管理器的深色、浅色主题
+    property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    property <color> list-bg: root.dark ? #191919 : #ffffff;
+    property <color> text-color: root.dark ? #ffffff : #000000;
+    property <color> header-color: root.dark ? #dedede : #4c607a;
+    property <color> separator: root.dark ? #636363 : #e5e5e5;
+    property <color> hover-bg: root.dark ? #4d4d4d : #e5f3ff;
+    property <color> selected-bg: root.dark ? #626262 : #cce8ff;
+    property <color> selected-border: root.dark ? #60cdff : #0078d4;
+    property <color> hover-selected-bg: root.dark ? #505050 : #cce8ff;
+    property <color> hover-selected-border: root.dark ? #c3c3c3 : #0078d4;
+    property <color> accent: #0078d4;
 
     forward-focus: keys;
     keys := FocusScope {
@@ -110,9 +127,7 @@ export component BrowserWindow inherits ThemedWindow {
             // 列表
             Rectangle {
                 vertical-stretch: 1;
-                border-width: 1px;
-                border-color: Palette.border;
-                border-radius: 4px;
+                background: root.list-bg;
                 clip: true;
 
                 if root.message != "": VerticalLayout {
@@ -122,6 +137,7 @@ export component BrowserWindow inherits ThemedWindow {
                         text: root.message;
                         horizontal-alignment: center;
                         wrap: word-wrap;
+                        color: root.text-color;
                     }
                     if root.needs-password: HorizontalLayout {
                         alignment: center;
@@ -134,26 +150,50 @@ export component BrowserWindow inherits ThemedWindow {
                 }
 
                 if root.message == "": VerticalLayout {
-                    // 表头（各列和下面的行对齐）
+                    // 表头：没有底色，文字常规粗细，每列最后一个像素是一条竖线
                     Rectangle {
-                        height: 30px;
-                        background: Palette.alternate-background;
-                        HorizontalLayout {
-                            padding-left: root.gap + 4px;
-                            spacing: 12px;
-                            Text { text: @tr("名称"); width: 18px + 8px + root.name-width; vertical-alignment: center; font-weight: 600; }
-                            Text { text: @tr("大小"); width: 90px; horizontal-alignment: right; vertical-alignment: center; font-weight: 600; }
-                            Text { text: @tr("修改时间"); width: 140px; vertical-alignment: center; font-weight: 600; }
-                            Rectangle { horizontal-stretch: 1; }
+                        height: 27px;
+                        Text { x: 30px; height: parent.height; text: @tr("名称"); font-size: 12px; color: root.header-color; vertical-alignment: center; }
+                        Text { x: root.name-col + 6px; height: parent.height; text: @tr("修改日期"); font-size: 12px; color: root.header-color; vertical-alignment: center; }
+                        Text { x: root.name-col + root.date-col + 6px; height: parent.height; text: @tr("类型"); font-size: 12px; color: root.header-color; vertical-alignment: center; }
+                        Text { x: root.name-col + root.date-col + root.type-col + 6px; height: parent.height; text: @tr("大小"); font-size: 12px; color: root.header-color; vertical-alignment: center; }
+                        Rectangle { x: root.name-col - 1px; width: 1px; background: root.separator; }
+                        Rectangle { x: root.name-col + root.date-col - 1px; width: 1px; background: root.separator; }
+                        Rectangle { x: root.name-col + root.date-col + root.type-col - 1px; width: 1px; background: root.separator; }
+                        Rectangle { x: root.name-col + root.date-col + root.type-col + root.size-col - 1px; width: 1px; background: root.separator; }
+                        // 按名称升序排列的小箭头，贴着表头顶边
+                        Path {
+                            x: 144px;
+                            y: 1px;
+                            width: 7px;
+                            height: 4px;
+                            viewbox-width: 7;
+                            viewbox-height: 4;
+                            commands: "M 0 4 L 3.5 0 L 7 4";
+                            stroke: root.header-color;
+                            stroke-width: 1px;
                         }
                     }
+
                     // 行上的鼠标由每行自己的 TouchArea 处理；空白处的由下面这个 TouchArea 处理。它在列表下面，
                     // 列表本身不处理鼠标按下，按在空白处时事件会落到它上面；滚轮会穿过它交给列表。
                     // 它不随行回收，框选时滚动也不会丢。
                     Rectangle {
                         clip: true;
 
+                        // 空文件夹
+                        if root.rows.length == 0: Text {
+                            y: 18px;
+                            width: parent.width;
+                            text: @tr("此文件夹为空。");
+                            font-size: 12px;
+                            color: root.text-color;
+                            horizontal-alignment: center;
+                        }
+
                         band := TouchArea {
+                            y: root.list-top;
+                            height: parent.height - root.list-top;
                             // 列表滚动条那一条留给滚动条
                             width: parent.width - (lv.content-height > lv.visible-height ? 14px : 0px);
                             // 按下的位置（纵坐标是内容坐标，不随滚动变）、是否已经拖成框选
@@ -167,15 +207,16 @@ export component BrowserWindow inherits ThemedWindow {
                             property <int> sent-to: -1;
                             property <length> cur-y: self.mouse-y - lv.content-y;
 
-                            // 框碰到的行：横向要和行（gap 到 gap + row-width）有重叠，纵向按行高算
+                            // 框碰到的行：横向要和行（gap 到 gap + row-width）有重叠，
+                            // 纵向要和某一行（第 i 行在 i*pitch 到 i*pitch + row-height）有重叠
                             function update-band() {
                                 let left = min(self.start-x, self.mouse-x);
                                 let right = max(self.start-x, self.mouse-x);
                                 let lo = min(self.start-y, self.cur-y);
                                 let hi = max(self.start-y, self.cur-y);
                                 let across = right >= root.gap && left <= root.gap + root.row-width;
-                                let first = max(0, floor(lo / 28px));
-                                let last = min(root.rows.length - 1, floor(hi / 28px));
+                                let first = max(0, ceil((lo - root.row-height) / root.pitch));
+                                let last = min(root.rows.length - 1, floor(hi / root.pitch));
                                 if (!across || first > last) {
                                     // 框里没有行
                                     if (self.sent-to != -1 || self.sent-from != -1) {
@@ -244,51 +285,83 @@ export component BrowserWindow inherits ThemedWindow {
                         }
 
                         lv := ListView {
+                            y: root.list-top;
+                            height: parent.height - root.list-top;
                             for row[i] in root.rows: Rectangle {
-                                height: 28px;
-                                // 一行：前面空出 gap，只到最后一列为止
+                                height: root.pitch;
+                                // 一行：前面空出 gap，高 row-height，下面 4px 的缝不属于这一行
                                 Rectangle {
                                     x: root.gap;
+                                    y: 0px;
                                     width: root.row-width;
-                                    border-radius: 4px;
-                                    background: row.selected ? Palette.selection-background
-                                        : ta.has-hover ? Palette.alternate-background : transparent;
-                                    HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 6px;
-                                        spacing: 12px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            Text {
-                                                text: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
-                                                font-family: "Segoe Fluent Icons";
-                                                font-size: 16px;
-                                                width: 18px;
-                                                vertical-alignment: center;
-                                                color: row.is-dir ? #e8a33d : row.selected ? Palette.selection-foreground : Palette.foreground;
-                                            }
-                                            Text {
-                                                text: row.name;
-                                                width: root.name-width;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                                color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                            }
-                                        }
-                                        Text {
-                                            text: row.size;
-                                            width: 90px;
-                                            horizontal-alignment: right;
-                                            vertical-alignment: center;
-                                            color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                        }
-                                        Text {
-                                            text: row.modified;
-                                            width: 140px;
-                                            vertical-alignment: center;
-                                            color: row.selected ? Palette.selection-foreground : Palette.foreground;
-                                        }
+                                    height: root.row-height;
+                                    border-radius: 2px;
+                                    border-width: row.selected ? 1px : 0px;
+                                    border-color: ta.has-hover ? root.hover-selected-border : root.selected-border;
+                                    background: row.selected ? (ta.has-hover ? root.hover-selected-bg : root.selected-bg)
+                                        : ta.has-hover ? root.hover-bg : transparent;
+
+                                    // 图标：行开始后 4px，16px
+                                    if row.icon.width > 0: Image {
+                                        x: 4px;
+                                        y: (parent.height - 16px) / 2;
+                                        width: 16px;
+                                        height: 16px;
+                                        source: row.icon;
                                     }
+                                    if row.icon.width == 0: Text {
+                                        x: 4px;
+                                        width: 16px;
+                                        height: parent.height;
+                                        text: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
+                                        font-family: "Segoe Fluent Icons";
+                                        font-size: 16px;
+                                        vertical-alignment: center;
+                                        color: row.is-dir ? #e8a33d : root.text-color;
+                                    }
+                                    // 名称：行开始后 24px，到名称列结束前 6px
+                                    Text {
+                                        x: 24px;
+                                        width: root.name-col - root.gap - 24px - 6px;
+                                        height: parent.height;
+                                        text: row.name;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: root.text-color;
+                                    }
+                                    // 修改日期、类型：各列左边往右 6px；大小：靠右，右边留 8px
+                                    Text {
+                                        x: root.name-col - root.gap + 6px;
+                                        width: root.date-col - 12px;
+                                        height: parent.height;
+                                        text: row.modified;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: root.text-color;
+                                    }
+                                    Text {
+                                        x: root.name-col + root.date-col - root.gap + 6px;
+                                        width: root.type-col - 12px;
+                                        height: parent.height;
+                                        text: row.kind;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: root.text-color;
+                                    }
+                                    Text {
+                                        x: root.name-col + root.date-col + root.type-col - root.gap;
+                                        width: root.size-col - 8px;
+                                        height: parent.height;
+                                        text: row.size;
+                                        font-size: 12px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        color: root.text-color;
+                                    }
+
                                     // 整行都属于这一项：按下是选中（没选中的马上只选它，选中的等松开再说），
                                     // 拖动是把选中的项拖到资源管理器，双击是打开
                                     ta := TouchArea {
@@ -318,15 +391,15 @@ export component BrowserWindow inherits ThemedWindow {
                             }
                         }
 
-                        // 框
+                        // 框（坐标换回列表里）
                         if band.selecting: Rectangle {
                             x: min(band.start-x, band.mouse-x);
-                            y: min(band.start-y, band.cur-y) + lv.content-y;
+                            y: min(band.start-y, band.cur-y) + lv.content-y + root.list-top;
                             width: abs(band.mouse-x - band.start-x);
                             height: abs(band.cur-y - band.start-y);
-                            background: Palette.selection-background.with-alpha(0.15);
+                            background: root.accent.with-alpha(0.25);
                             border-width: 1px;
-                            border-color: Palette.selection-background.darker(0.4);
+                            border-color: root.accent;
                         }
                     }
                 }
@@ -337,6 +410,7 @@ export component BrowserWindow inherits ThemedWindow {
                 spacing: 8px;
                 Text {
                     text: root.status;
+                    font-size: 12px;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                     overflow: elide;
