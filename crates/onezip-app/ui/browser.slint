@@ -159,6 +159,8 @@ export component BrowserWindow inherits ThemedWindow {
                             property <bool> shift;
                             // 这次按下已经拖出去了：松开前不再框选
                             property <bool> out;
+                            // 按在一行原本选中的项上：框还没离开这一行时不动选择（可能是要往旁边拖出去）
+                            property <bool> on-selected;
                             // 上一次交给 Rust 的范围，没变就不再发
                             property <int> sent-from: -1;
                             property <int> sent-to: -1;
@@ -181,6 +183,8 @@ export component BrowserWindow inherits ThemedWindow {
                                         self.sent-to = -1;
                                         root.band-select(-1, -1);
                                     }
+                                } else if (self.on-selected && self.sent-from == -1 && first == last && first == from) {
+                                    // 还在按下的那一行里，先不改选择
                                 } else if (from != self.sent-from || to != self.sent-to) {
                                     self.sent-from = from;
                                     self.sent-to = to;
@@ -199,6 +203,7 @@ export component BrowserWindow inherits ThemedWindow {
                                     self.sent-from = -1;
                                     self.sent-to = -1;
                                     self.out = false;
+                                    self.on-selected = root.row-at(self.start-y) >= 0 && root.rows[root.row-at(self.start-y)].selected;
                                     root.list-pressed();
                                     // 不按 ctrl、shift 时：按在没选中的行上马上只选它，按在选中的行上等松开再说
                                     // （可能要把选中的几项一起拖出去），按在空白处全不选
