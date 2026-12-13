@@ -34,7 +34,7 @@ pub struct Entry {
 /// 列出压缩包内容，不做任何改动。
 pub fn list(archive: &Path, password: Option<String>) -> Result<Vec<Entry>> {
     #[cfg(windows)]
-    if onezip_formats::engine(&archive.to_string_lossy()) == onezip_formats::Engine::SevenZip {
+    if read_with_7z(archive) {
         return crate::sevenzip::list(archive, password);
     }
     let job = match open(archive, Output::Default, false, password)?.0 {
@@ -58,10 +58,12 @@ pub fn list(archive: &Path, password: Option<String>) -> Result<Vec<Entry>> {
 /// 完整校验压缩包（解码一遍、核对校验和），不写出任何文件。
 pub fn test(archive: &Path, password: Option<String>, observer: Observer) -> Result<()> {
     #[cfg(windows)]
-    if onezip_formats::engine(&archive.to_string_lossy()) == onezip_formats::Engine::SevenZip {
+    if read_with_7z(archive) {
         return crate::sevenzip::test(archive, password, observer);
     }
-    let job = match open(archive, Output::Default, false, password)?.0 {
+    let opened = open(archive, Output::Default, false, password);
+    let opened = opened.map_err(|e| not_an_archive(archive, &ExtractRequest::default(), e))?;
+    let job = match opened.0 {
         State::Fresh(job, _) => job,
         _ => bail!(t!("这个压缩包正解到一半，不能测试；继续解压即可完成")),
     };
@@ -72,6 +74,16 @@ pub fn test(archive: &Path, password: Option<String>, observer: Observer) -> Res
     let o = observer.clone();
     job.verify(&move |n| o(Event::Progressed(n)))
         .context(t!("压缩包已损坏"))
+}
+
+/// 只读（列出、测试）时交给 7z.dll：7z.dll 的格式，以及藏在别的文件里的 7z / RAR
+/// （hatchzip-core 只认开头就是压缩包的；藏着的 zip 它能读）。
+#[cfg(windows)]
+fn read_with_7z(archive: &Path) -> bool {
+    let name = archive.to_string_lossy();
+    onezip_formats::engine(&name) == onezip_formats::Engine::SevenZip
+        || (!onezip_formats::is_archive(&name)
+            && crate::embedded::find(archive).is_some_and(|e| e.kind != crate::embedded::Kind::Zip))
 }
 
 /// 请求里的输出目录是谁定的。`Smart` 时它是界面按压缩包名字在所选文件夹里算出来的子文件夹，
@@ -114,13 +126,20 @@ pub(crate) fn extract(
     stop: &Arc<AtomicBool>,
     confirm: &mut dyn FnMut(&Confirm) -> bool,
 ) -> Result<Outcome> {
+    if !req.joined.is_empty() && !cfg!(windows) {
+        bail!(t!("几个文件接起来解压只支持 Windows"));
+    }
     if crate::route::local(archive, req) == Local::Peel {
         return crate::remote::extract_file(archive, req, observer, stop, confirm);
     }
-    let (outcome, nested) = extract_any(archive, req, observer.clone(), stop, confirm)?;
-    let Outcome::Finished { output, warning } = outcome else {
+    let (outcome, nested) = extract_any(archive, req, observer.clone(), stop, confirm).map_err(|e| not_an_archive(archive, req, e))?;
+    let Outcome::Finished { mut output, warning } = outcome else {
         return Ok(outcome);
     };
+    // 每次只解一层：解出来的文件里又藏着压缩包时只提醒，让用户自己决定要不要接着解。
+    if let Some(hidden) = sole_file(&output).filter(|f| crate::embedded::find(f).is_some()) {
+        observer(Event::Note(t!("解出的 {} 里还藏着压缩包，可以右键它继续解压", hidden.file_name().unwrap_or_default().to_string_lossy())));
+    }
     if !req.nested {
         return Ok(Outcome::Finished { output, warning });
     }
@@ -145,7 +164,11 @@ pub(crate) fn extract(
             ..req.clone()
         };
         match extract_any(&next, &sub, observer.clone(), stop, &mut |_| true) {
-            Ok((Outcome::Finished { .. }, more)) => inner = more,
+            // 报告最里面那层的位置：中间包已经删了，"打开"要定位到真正解出的东西。
+            Ok((Outcome::Finished { output: o, .. }, more)) => {
+                output = o;
+                inner = more;
+            }
             Ok((Outcome::Paused, _)) => return Ok(Outcome::Paused),
             // 看着像压缩包但打不开：保留它，不算失败。
             Err(e) => {
@@ -155,6 +178,32 @@ pub(crate) fn extract(
         }
     }
     Ok(Outcome::Finished { output, warning })
+}
+
+/// 名字不像压缩包、开头也不是压缩包、里面也没藏着压缩包的文件打不开时，直接这么说，
+/// 而不是转述引擎"读不懂这个 zip"之类的话。
+fn not_an_archive(archive: &Path, req: &ExtractRequest, e: anyhow::Error) -> anyhow::Error {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    if crate::needs_password(&e)
+        || crate::same_names(&e).is_some()
+        || !req.joined.is_empty()
+        || onezip_formats::is_archive(&name)
+        || crate::embedded::starts_as_archive(archive)
+        || crate::embedded::find(archive).is_some()
+    {
+        return e;
+    }
+    anyhow::anyhow!(t!("{} 不是压缩包，里面也没有找到藏着的压缩包", name))
+}
+
+/// `output` 是一个文件，或是只有一个文件的文件夹时返回那个文件。
+fn sole_file(output: &Path) -> Option<PathBuf> {
+    if output.is_file() {
+        return Some(output.to_path_buf());
+    }
+    let mut entries = std::fs::read_dir(output).ok()?;
+    let only = entries.next()?.ok()?;
+    (entries.next().is_none() && only.file_type().ok()?.is_file()).then(|| only.path())
 }
 
 /// 解一个包（引擎见 [`crate::route`]）。完成时另外返回"解出来唯一的那个文件，如果它是压缩包"。

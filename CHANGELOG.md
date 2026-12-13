@@ -9,10 +9,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Drag to select in the browse window, with the same rules as File Explorer's details view (taken from Wine's list view control and the Files app): each row starts after a small gap on the left and ends at the last column. Dragging from empty space (the gap before the rows, the space right of the last column, or below the last item) draws a selection box over the rows it touches; Ctrl+box toggles them, Shift+box adds them, and dragging past the top or bottom edge scrolls the list. Pressing anywhere on a row selects it, and dragging a row drags the selected items out to File Explorer.
+- Extract archives hidden inside other files ("图种", archives disguised as videos on cloud drives), without renaming them. Like 7-Zip, the extract items in the right-click menu now show on every file, not just archive names; OneZip looks for an archive when one is clicked and says so if there is none. A zip is found behind anything from the directory at its end; a 7z or RAR is found right after a JPEG, PNG, GIF, MP4/MOV, BMP or RIFF (WebP, AVI, WAV) file. One layer is extracted at a time: when what comes out still hides an archive, OneZip says so and leaves it to be right-clicked. "Extract then delete" and "extract while deleting" stay on archive names only.
+- "Extract together as volumes" in the Windows 11 right-click menu when two or more files are selected: they are joined end to end in file name order (numbers compared by value) and extracted as one archive, for parts split by hand with names that aren't `.001` / `.part1`. The files are kept. `onezipc x first --join second third` does the same.
 
 ### Changed
 
 - The browse window's list looks like File Explorer's details view: the same columns and widths (Name, Date modified, Type, Size), a plain header with separators and a sort arrow, 24px rows with a 4px gap, the system's file icons and type names, dates in the system's short date and time format, sizes in KB like Explorer, Explorer's hover and selection colors in light and dark mode, "This folder is empty." in an empty folder, and a status bar like "61 items | 2 items selected 69 bytes".
+
+### Fixed
+
+- A zip hidden behind a video and named `.zip` opens in the browse window and when keeping the archive, where 7z.dll used to say it doesn't recognize the file.
+- When nested unpacking goes on into an inner archive, the finished task points at what came out of the innermost one, not at the deleted middle archive.
 
 ## [0.3.2] - 2026-12-05
 

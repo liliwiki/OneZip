@@ -15,6 +15,12 @@ pub enum Entry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
+    /// 选中的全是文件（不是文件夹）时显示。像 7-Zip 一样，解压对任何文件都显示：
+    /// 图片、视频里可能藏着压缩包，点了才去找（找不到就说不是压缩包）。
+    Files,
+    /// 选中两个以上、全是文件时显示（当成分卷接起来解压）。传统注册表菜单不显示：
+    /// 它对每个文件各启动一次，拿不到全部选中的文件。
+    SeveralFiles,
     /// 选中的全是压缩包时才显示。
     Archives,
     /// 选中的全是能边解边删的压缩包时才显示。
@@ -28,6 +34,8 @@ pub enum Command {
     ExtractToFolder,
     ExtractHere,
     ExtractTo,
+    /// 选中的几个文件按文件名顺序首尾相接，当成一个压缩包解压（用户自己拆开的分卷）。
+    ExtractJoined,
     /// 先正常解压，全部成功后再删除压缩包（回收站或直接删除，看设置）。
     ExtractThenDelete,
     /// 边解压边删除压缩包，释放空间（只有部分格式能这样做）。
@@ -58,11 +66,12 @@ pub const MENU: &[Entry] = &[
     Entry::Command(Command::ExtractToFolder),
     Entry::Command(Command::ExtractHere),
     Entry::Command(Command::ExtractTo),
-    Entry::Separator(Show::Archives),
+    Entry::Command(Command::ExtractJoined),
+    Entry::Separator(Show::Files),
     Entry::Command(Command::ExtractThenDelete),
     Entry::Command(Command::ExtractAndDelete),
     Entry::Command(Command::Test),
-    Entry::Separator(Show::Archives),
+    Entry::Separator(Show::Files),
     Entry::Command(Command::AddTo),
     Entry::Command(Command::Add7z),
     Entry::Command(Command::AddZip),
@@ -87,7 +96,9 @@ impl Command {
         match self {
             Command::AddTo | Command::Add7z | Command::AddZip | Command::Hash(_) => Show::Always,
             Command::ExtractAndDelete => Show::InPlace,
-            _ => Show::Archives,
+            Command::ExtractThenDelete => Show::Archives,
+            Command::ExtractJoined => Show::SeveralFiles,
+            _ => Show::Files,
         }
     }
 
@@ -98,6 +109,7 @@ impl Command {
             Command::ExtractToFolder => "folder",
             Command::ExtractHere => "here",
             Command::ExtractTo => "to",
+            Command::ExtractJoined => "joined",
             Command::ExtractThenDelete => "deleteafter",
             Command::ExtractAndDelete => "inplace",
             Command::Test => "test",
@@ -118,6 +130,7 @@ impl Command {
             Command::ExtractToFolder => &["--extract-folder"],
             Command::ExtractHere => &["--extract-here"],
             Command::ExtractTo => &["--extract-to"],
+            Command::ExtractJoined => &["--extract-joined"],
             Command::ExtractThenDelete => &["--delete-after", "--extract-smart"],
             Command::ExtractAndDelete => &["--reclaim", "--extract-smart"],
             Command::Test => &["--test"],
@@ -135,6 +148,7 @@ impl Command {
             Command::ExtractToFolder => t!("解压到同名文件夹"),
             Command::ExtractHere => t!("解压到当前位置"),
             Command::ExtractTo => t!("解压文件…"),
+            Command::ExtractJoined => t!("作为分卷一起解压"),
             Command::ExtractThenDelete => t!("解压后删除压缩包"),
             Command::ExtractAndDelete => t!("边解压边删除压缩包"),
             Command::Test => t!("测试压缩包"),
@@ -169,7 +183,7 @@ impl Command {
     }
 }
 
-/// 是否显示某一项：解压类只在选中的全是压缩包时出现。
+/// 是否显示某一项：解压类对任何文件都显示，删除压缩包的两项只对压缩包显示。
 /// 去掉用户在设置里隐藏的项（`hidden` 是命令 id），并去掉因此落在开头、结尾或连在一起的分隔线。
 pub fn without_hidden(hidden: &[String]) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
@@ -186,10 +200,12 @@ pub fn without_hidden(hidden: &[String]) -> Vec<Entry> {
     out
 }
 
-pub fn visible(entry: Entry, paths: &[String]) -> bool {
+pub fn visible(entry: Entry, paths: &[String], is_dir: impl Fn(&str) -> bool) -> bool {
     !paths.is_empty()
         && match entry.show() {
             Show::Always => true,
+            Show::Files => paths.iter().all(|p| !is_dir(p)),
+            Show::SeveralFiles => paths.len() >= 2 && paths.iter().all(|p| !is_dir(p)),
             Show::Archives => paths.iter().all(|p| is_archive(p)),
             Show::InPlace => paths.iter().all(|p| is_archive(p) && in_place(p)),
         }
@@ -220,25 +236,36 @@ mod tests {
     }
 
     #[test]
-    fn extraction_only_on_archives() {
+    fn extraction_on_any_file() {
         let zip = vec![r"C:\a.zip".to_string()];
-        let mixed = vec![r"C:\a.zip".to_string(), r"C:\b.txt".to_string()];
+        let mixed = vec![r"C:\a.zip".to_string(), r"C:\b.jpg".to_string()];
+        let folder = vec![r"C:\照片".to_string()];
+        let dir = |p: &str| p.ends_with("照片");
         let extract = Entry::Command(Command::SmartExtract);
         let add = Entry::Command(Command::Add7z);
-        assert!(visible(extract, &zip));
-        assert!(!visible(extract, &mixed));
-        assert!(!visible(Entry::Separator(Show::Archives), &mixed));
-        assert!(visible(add, &mixed));
-        assert!(!visible(add, &[]));
+        assert!(visible(extract, &zip, dir));
+        // 图片、视频里可能藏着压缩包：解压项照样显示，文件夹上不显示。
+        assert!(visible(extract, &mixed, dir));
+        assert!(visible(Entry::Command(Command::Test), &[r"C:\b.jpg".to_string()], dir));
+        assert!(!visible(extract, &folder, dir));
+        assert!(visible(Entry::Separator(Show::Files), &mixed, dir));
+        assert!(visible(add, &mixed, dir));
+        assert!(!visible(add, &[], dir));
+        // 分卷一起解压：两个以上文件才有。
+        let joined = Entry::Command(Command::ExtractJoined);
+        assert!(visible(joined, &mixed, dir));
+        assert!(!visible(joined, &zip, dir));
+        assert!(!visible(joined, &[zip[0].clone(), folder[0].clone()], dir));
+        // 删除压缩包的两项只对压缩包。
         let delete = Entry::Command(Command::ExtractAndDelete);
-        assert!(visible(delete, &[r"C:\a.iso".to_string()]));
-        assert!(visible(delete, &[r"C:\a.cab".to_string()]));
-        assert!(!visible(delete, &[r"C:\a.dmg".to_string()]));
-        assert!(visible(extract, &[r"C:\a.dmg".to_string()]));
-        // 解压后再删：任何能解压的都行
+        assert!(visible(delete, &[r"C:\a.iso".to_string()], dir));
+        assert!(visible(delete, &[r"C:\a.cab".to_string()], dir));
+        assert!(!visible(delete, &[r"C:\a.dmg".to_string()], dir));
+        assert!(!visible(delete, &[r"C:\b.jpg".to_string()], dir));
+        assert!(visible(extract, &[r"C:\a.dmg".to_string()], dir));
         let after = Entry::Command(Command::ExtractThenDelete);
-        assert!(visible(after, &[r"C:\a.dmg".to_string()]));
-        assert!(!visible(after, &mixed));
+        assert!(visible(after, &[r"C:\a.dmg".to_string()], dir));
+        assert!(!visible(after, &mixed, dir));
     }
 
     #[test]

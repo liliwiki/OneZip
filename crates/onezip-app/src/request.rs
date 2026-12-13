@@ -33,6 +33,8 @@ pub enum Action {
         ask_folder: bool,
         delete: Delete,
     },
+    /// 选中的几个文件按文件名顺序首尾相接，当成一个压缩包解压（智能放置、保留原文件）。
+    ExtractJoined,
     Test,
     /// 打开浏览窗口，看压缩包里有什么。
     Open,
@@ -64,6 +66,7 @@ impl Request {
                 "--extract-here" => action = Some(extract(Placement::Here, false)),
                 "--extract-folder" => action = Some(extract(Placement::NewFolder, false)),
                 "--extract-to" => action = Some(extract(Placement::Smart, true)),
+                "--extract-joined" => action = Some(Action::ExtractJoined),
                 "--reclaim" => delete = Delete::InPlace,
                 "--delete-after" => delete = Delete::After,
                 "--test" => action = Some(Action::Test),
@@ -126,6 +129,7 @@ impl Request {
                     Delete::After => 2,
                 }
             ),
+            Action::ExtractJoined => "joined".into(),
             Action::Test => "test".into(),
             Action::Open => "open".into(),
             Action::Compress(f) => format!("compress {}", f.map_or("ask", |f| f.extension())),
@@ -168,6 +172,7 @@ impl Request {
                     },
                 }
             }
+            ("joined", _) => Action::ExtractJoined,
             ("test", _) => Action::Test,
             ("open", _) => Action::Open,
             ("compress", Some("ask")) => Action::Compress(None),
@@ -307,6 +312,10 @@ mod tests {
         assert_eq!(h.action, Action::Hash(HashKind::ALL.to_vec()));
         let hl: Vec<String> = h.encode().lines().map(str::to_string).collect();
         assert_eq!(Request::decode(&hl[..hl.len() - 1]), Some(h));
+        let j = args(&["--extract-joined", r"D:\图1.jpg", r"D:\图2.jpg"]);
+        assert_eq!(j.action, Action::ExtractJoined);
+        let lines: Vec<String> = j.encode().lines().map(str::to_string).collect();
+        assert_eq!(Request::decode(&lines[..lines.len() - 1]), Some(j));
         let c = args(&["--compress-7z", "a"]);
         assert_eq!(c.action, Action::Compress(Some(Format::SevenZ)));
         let lines: Vec<String> = c.encode().lines().map(str::to_string).collect();

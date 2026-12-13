@@ -162,7 +162,7 @@ impl IExplorerCommand_Impl for Sub_Impl {
     }
 
     fn GetState(&self, items: Ref<IShellItemArray>, _slow: BOOL) -> Result<u32> {
-        let show = visible(self.entry, &paths(items.as_ref()));
+        let show = visible(self.entry, &paths(items.as_ref()), is_dir);
         Ok(if show { ECS_ENABLED.0 } else { ECS_HIDDEN.0 } as u32)
     }
 

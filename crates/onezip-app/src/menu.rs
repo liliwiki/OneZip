@@ -23,13 +23,16 @@ struct Item {
 }
 
 /// 某类文件上的菜单项，按 onezip-menu 的顺序和分组。校验值另外放进 "CRC SHA" 二级菜单。
-/// `archive`：右键的是压缩包；`in_place`：它能边解边删。
-fn items(archive: bool, in_place: bool, hash: bool, settings: &Settings) -> Vec<Item> {
+/// `file`：右键的是文件（不是文件夹）；`archive`：是压缩包；`in_place`：它能边解边删。
+fn items(file: bool, archive: bool, in_place: bool, hash: bool, settings: &Settings) -> Vec<Item> {
     let mut out = Vec::new();
     let mut separator = false;
     for (n, entry) in MENU.iter().enumerate() {
         let shown = match entry.show() {
             Show::Always => true,
+            Show::Files => file,
+            // 注册表菜单对每个选中的文件各启动一次，没法把几个文件交给同一次解压。
+            Show::SeveralFiles => false,
             Show::Archives => archive,
             Show::InPlace => archive && in_place,
         } && match entry {
@@ -87,7 +90,7 @@ mod imp {
 
     /// OneZip 子菜单最后的 "CRC SHA" 二级菜单（Win11 第一层菜单里是平铺的）。
     fn add_hash(base: &str, exe: &Path, settings: &Settings) -> Result<()> {
-        let hash_items = items(false, false, true, settings);
+        let hash_items = items(false, false, false, true, settings);
         if hash_items.is_empty() {
             return Ok(());
         }
@@ -113,21 +116,22 @@ mod imp {
         let _ = hkcu.delete_subkey_all(format!(r"{ROOT}\{base}\shell\{VERB_HASH}"));
     }
 
-    /// （注册表位置，是否压缩包，能否边解边删）
-    fn bases() -> Vec<(String, bool, bool)> {
-        let mut v: Vec<(String, bool, bool)> = onezip_formats::archive_extensions()
-            .map(|e| (format!(r"SystemFileAssociations\.{e}"), true, onezip_formats::in_place(&format!("x.{e}"))))
+    /// （注册表位置，是否文件，是否压缩包，能否边解边删）
+    fn bases() -> Vec<(String, bool, bool, bool)> {
+        let mut v: Vec<(String, bool, bool, bool)> = onezip_formats::archive_extensions()
+            .map(|e| (format!(r"SystemFileAssociations\.{e}"), true, true, onezip_formats::in_place(&format!("x.{e}"))))
             .collect();
-        v.push(("*".into(), false, false));
-        v.push(("Directory".into(), false, false));
+        // 任何文件：解压项也显示（可能藏着压缩包）。压缩包上同名的 OneZip 项以上面更具体的为准。
+        v.push(("*".into(), true, false, false));
+        v.push(("Directory".into(), false, false, false));
         v
     }
 
     /// 按设置写传统菜单（隐藏的项不写）。
     pub fn register(exe: &Path, settings: &Settings) -> Result<()> {
         unregister();
-        for (base, archive, in_place) in bases() {
-            add(&base, exe, &items(archive, in_place, false, settings))?;
+        for (base, file, archive, in_place) in bases() {
+            add(&base, exe, &items(file, archive, in_place, false, settings))?;
             add_hash(&base, exe, settings)?;
         }
         notify();
@@ -135,7 +139,7 @@ mod imp {
     }
 
     pub fn unregister() {
-        for (base, _, _) in bases() {
+        for (base, _, _, _) in bases() {
             remove(&base);
         }
         notify();
@@ -208,28 +212,33 @@ mod tests {
     fn registry_menu_follows_the_model() {
         // 都显示时
         let d = Settings { menu_hidden: Vec::new(), ..Settings::default() };
-        let zip: Vec<String> = items(true, true, false, &d).iter().map(|i| i.key.clone()).collect();
+        let keys = |file, archive, in_place, d: &Settings| -> Vec<String> {
+            items(file, archive, in_place, false, d).iter().map(|i| i.key.clone()).collect()
+        };
+        let seps = |file, archive, in_place, d: &Settings| -> Vec<bool> {
+            items(file, archive, in_place, false, d).iter().map(|i| i.separator_before).collect()
+        };
         assert_eq!(
-            zip,
-            ["00smart", "01folder", "02here", "03to", "05deleteafter", "06inplace", "07test", "09add", "10add7z", "11addzip"]
+            keys(true, true, true, &d),
+            ["00smart", "01folder", "02here", "03to", "06deleteafter", "07inplace", "08test", "10add", "11add7z", "12addzip"]
         );
-        let sep: Vec<bool> = items(true, true, false, &d).iter().map(|i| i.separator_before).collect();
-        assert_eq!(sep, [false, false, false, false, true, false, false, true, false, false]);
-        let dmg: Vec<String> = items(true, false, false, &d).iter().map(|i| i.key.clone()).collect();
+        assert_eq!(seps(true, true, true, &d), [false, false, false, false, true, false, false, true, false, false]);
+        let dmg = keys(true, true, false, &d);
         assert!(!dmg.iter().any(|k| k.ends_with("inplace")));
         assert!(dmg.iter().any(|k| k.ends_with("deleteafter")));
-        let file: Vec<String> = items(false, false, false, &d).iter().map(|i| i.key.clone()).collect();
-        assert_eq!(file, ["09add", "10add7z", "11addzip"]);
-        assert!(!items(false, false, false, &d)[0].separator_before);
-        let hash: Vec<String> = items(false, false, true, &d).iter().map(|i| i.args.clone()).collect();
+        // 任何文件：解压和测试也有（可能藏着压缩包），删除压缩包的两项没有；"分卷一起解压"注册表菜单做不到。
+        assert_eq!(keys(true, false, false, &d), ["00smart", "01folder", "02here", "03to", "08test", "10add", "11add7z", "12addzip"]);
+        assert_eq!(seps(true, false, false, &d), [false, false, false, false, true, true, false, false]);
+        // 文件夹
+        assert_eq!(keys(false, false, false, &d), ["10add", "11add7z", "12addzip"]);
+        assert!(!seps(false, false, false, &d)[0]);
+        let hash: Vec<String> = items(false, false, false, true, &d).iter().map(|i| i.args.clone()).collect();
         assert_eq!(hash, ["--hash crc32", "--hash md5", "--hash sha256", "--hash *"]);
 
         // 隐藏一些：分隔线不会落在开头或连着
         let d = Settings { menu_hidden: vec!["inplace".into(), "test".into(), "md5".into()], ..Settings::default() };
-        let keys: Vec<String> = items(true, true, false, &d).iter().map(|i| i.key.clone()).collect();
-        assert_eq!(keys, ["00smart", "01folder", "02here", "03to", "05deleteafter", "09add", "10add7z", "11addzip"]);
-        let sep: Vec<bool> = items(true, true, false, &d).iter().map(|i| i.separator_before).collect();
-        assert_eq!(sep, [false, false, false, false, true, true, false, false]);
-        assert_eq!(items(false, false, true, &d).len(), 3);
+        assert_eq!(keys(true, true, true, &d), ["00smart", "01folder", "02here", "03to", "06deleteafter", "10add", "11add7z", "12addzip"]);
+        assert_eq!(seps(true, true, true, &d), [false, false, false, false, true, true, false, false]);
+        assert_eq!(items(false, false, false, true, &d).len(), 3);
     }
 }

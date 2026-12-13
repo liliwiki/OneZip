@@ -1,7 +1,7 @@
 //! onezipc.exe：OneZip 命令行（与 OneZip.exe 区分，Windows 文件名不分大小写）。
 //!
 //! ```text
-//! onezipc x <压缩包或URL> [-o 输出] [--here|--folder] [--keep] [--yes] [-p 密码] [--nested]
+//! onezipc x <压缩包或URL> [-o 输出] [--here|--folder] [--keep] [--yes] [-p 密码] [--nested] [--join 其余几段...]
 //! onezipc a <输出压缩包> <文件或文件夹>... [-t 7z|zip|tar.zst|tar.xz|tar.gz] [-l 0-9] [-p 密码]
 //! onezipc l <压缩包>
 //! onezipc t <压缩包>
@@ -79,6 +79,9 @@ enum Command {
         #[arg(help = t!("磁盘至少保留的空闲空间，单位 MB"))]
         #[arg(long, default_value_t = 512)]
         keep_free_mb: u64,
+        #[arg(help = t!("接在它后面的其余几段（用户自己拆开的分卷），按给出的顺序首尾相接当成一个压缩包；隐含 --keep"))]
+        #[arg(long, num_args = 1..)]
+        join: Vec<PathBuf>,
     },
     #[command(about = t!("压缩文件和文件夹"))]
     #[command(alias = "add")]
@@ -170,6 +173,7 @@ fn run(command: Command) -> Result<u8> {
             rename,
             nested,
             keep_free_mb,
+            join,
         } => {
             let named = output.is_some();
             let req = ExtractRequest {
@@ -183,7 +187,7 @@ fn run(command: Command) -> Result<u8> {
                 } else {
                     Placement::Smart
                 },
-                keep_source: keep,
+                keep_source: keep || !join.is_empty(),
                 password,
                 verify_first: verify,
                 keep_free: keep_free_mb << 20,
@@ -197,6 +201,7 @@ fn run(command: Command) -> Result<u8> {
                     Conflict::Refuse
                 },
                 nested,
+                joined: join,
                 connections: 0,
             };
             let (observer, bar) = progress();
