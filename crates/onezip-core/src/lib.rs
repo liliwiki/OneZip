@@ -10,6 +10,7 @@
 
 pub mod browse;
 pub mod compress;
+mod embedded;
 pub mod hash;
 pub mod http;
 mod local;

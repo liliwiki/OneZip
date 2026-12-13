@@ -228,6 +228,88 @@ fn nested_archive_is_unpacked_and_removed() {
     assert!(!outer.exists(), "外层包按边解边删应已删除");
 }
 
+/// 网盘上"伪装成视频"的包：一段 MP4 后面接 zip，再接一段 RAR 数据和一个空的 mdat。
+/// 把 `inner` 以 `name` 为名放进这样一个文件 `out`。
+fn disguise(inner: &Path, name: &str, out: &Path) {
+    let dir = tempfile::tempdir().unwrap();
+    let named = dir.path().join(name);
+    fs::copy(inner, &named).unwrap();
+    let zip = dir.path().join("z.zip");
+    onezip_core::compress(&CompressRequest::new(vec![named], zip.clone(), Format::Zip), quiet(), &stop()).unwrap();
+    let mp4_box = |kind: &[u8; 4], payload: &[u8]| {
+        let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(payload);
+        v
+    };
+    let mut bytes = mp4_box(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+    bytes.extend(mp4_box(b"free", b""));
+    bytes.extend(mp4_box(b"mdat", &[0x21; 3000]));
+    bytes.extend(mp4_box(b"moov", &[0x5a; 300]));
+    bytes.extend(fs::read(&zip).unwrap());
+    bytes.extend_from_slice(b"Rar!\x1a\x07\x01\0 not a real rar");
+    bytes.extend(mp4_box(b"mdat", b""));
+    fs::write(out, bytes).unwrap();
+}
+
+#[test]
+fn archive_hidden_behind_a_video_is_unpacked_layer_by_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source_tree(&dir.path().join("src"), "资料");
+    let seven = dir.path().join("a.7z");
+    onezip_core::compress(&CompressRequest::new(vec![src], seven.clone(), Format::SevenZ), quiet(), &stop()).unwrap();
+    // 视频 + zip（里面是 A1224.7z.tmp），外面再套一层：视频 + zip（里面是 课程_1.mp4）。
+    let middle = dir.path().join("middle.mp4");
+    disguise(&seven, "A1224.7z.tmp", &middle);
+    let outer = dir.path().join("课程_1.zip");
+    disguise(&middle, "课程_1.mp4", &outer);
+
+    for keep_source in [true, false] {
+        let out = dir.path().join(format!("out-{keep_source}"));
+        let req = ExtractRequest {
+            source: Source::Local(outer.clone()),
+            output: Some(out.clone()),
+            keep_source,
+            nested: true,
+            keep_free: 0,
+            ..Default::default()
+        };
+        let Outcome::Finished { output, .. } = onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap() else {
+            panic!("没有解完");
+        };
+        assert_eq!(common::read_tree(&out.join("资料")), common::sample_files());
+        assert_eq!(output, out.join("资料"), "报告的是最里面那层解出的东西");
+        let left: Vec<_> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["资料"], "中间包应已删除");
+        assert_eq!(outer.exists(), keep_source);
+    }
+}
+
+/// 只有一个真正的视频时不去拆它。
+#[test]
+fn a_lone_video_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("片段.mp4");
+    let mut bytes = vec![0, 0, 0, 16];
+    bytes.extend_from_slice(b"ftypisom\0\0\x02\0");
+    bytes.extend_from_slice(&[0, 0, 0, 12]);
+    bytes.extend_from_slice(b"mdatPK\x03\x04");
+    fs::write(&video, &bytes).unwrap();
+    let zip = dir.path().join("v.zip");
+    onezip_core::compress(&CompressRequest::new(vec![video], zip.clone(), Format::Zip), quiet(), &stop()).unwrap();
+    let out = dir.path().join("out");
+    let req = ExtractRequest {
+        source: Source::Local(zip),
+        output: Some(out.clone()),
+        keep_source: true,
+        nested: true,
+        keep_free: 0,
+        ..Default::default()
+    };
+    onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap();
+    assert_eq!(fs::read(out.join("片段.mp4")).unwrap(), bytes);
+}
+
 #[test]
 fn list_and_test() {
     let dir = tempfile::tempdir().unwrap();

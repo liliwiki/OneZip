@@ -118,7 +118,7 @@ pub(crate) fn extract(
         return crate::remote::extract_file(archive, req, observer, stop, confirm);
     }
     let (outcome, nested) = extract_any(archive, req, observer.clone(), stop, confirm)?;
-    let Outcome::Finished { output, warning } = outcome else {
+    let Outcome::Finished { mut output, warning } = outcome else {
         return Ok(outcome);
     };
     if !req.nested {
@@ -129,6 +129,7 @@ pub(crate) fn extract(
     let mut inner = nested;
     let mut depth = 0;
     while let Some(next) = inner.take() {
+        let Some(next) = real_name(next) else { break };
         depth += 1;
         if depth > MAX_NESTED {
             observer(Event::Note(t!("嵌套超过 {} 层，停止继续拆包", MAX_NESTED)));
@@ -145,7 +146,11 @@ pub(crate) fn extract(
             ..req.clone()
         };
         match extract_any(&next, &sub, observer.clone(), stop, &mut |_| true) {
-            Ok((Outcome::Finished { .. }, more)) => inner = more,
+            // 报告最里面那层的位置：中间包已经删了，"打开"要定位到真正解出的东西。
+            Ok((Outcome::Finished { output: o, .. }, more)) => {
+                output = o;
+                inner = more;
+            }
             Ok((Outcome::Paused, _)) => return Ok(Outcome::Paused),
             // 看着像压缩包但打不开：保留它，不算失败。
             Err(e) => {
@@ -155,6 +160,30 @@ pub(crate) fn extract(
         }
     }
     Ok(Outcome::Finished { output, warning })
+}
+
+/// 解出来唯一的那个文件要接着解开时，返回它该用的路径；不该解开时返回 `None`。
+///
+/// 名字像视频的只有真藏着压缩包时才解开（见 [`crate::embedded`]）。中间包会被删掉，所以先改回
+/// 真正的扩展名（`A1224.7z.tmp` → `A1224.7z`，藏着 zip 的 `教程_1.mp4` → `教程_1.zip`），
+/// 里面不止一项时新建的文件夹才不会叫 `A1224.7z.tmp-extracted`。改不了名就用原名。
+fn real_name(path: PathBuf) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let renamed = if onezip_formats::is_nested_candidate(&name) {
+        let stem = name.len().checked_sub(".tmp".len()).filter(|&n| name[n..].eq_ignore_ascii_case(".tmp"));
+        stem.map(|n| path.with_file_name(&name[..n]))
+    } else {
+        let ext = match crate::embedded::find(&path)?.kind {
+            crate::embedded::Kind::Zip => "zip",
+            crate::embedded::Kind::SevenZip => "7z",
+            crate::embedded::Kind::Rar => "rar",
+        };
+        Some(path.with_extension(ext))
+    };
+    match renamed {
+        Some(to) if std::fs::symlink_metadata(&to).is_err() && std::fs::rename(&path, &to).is_ok() => Some(to),
+        _ => Some(path),
+    }
 }
 
 /// 解一个包（引擎见 [`crate::route`]）。完成时另外返回"解出来唯一的那个文件，如果它是压缩包"。
@@ -322,7 +351,12 @@ fn sole_archive(job: &Job, out: &Path) -> Option<PathBuf> {
     if files.next().is_some() || !matches!(only.kind, Kind::File) {
         return None;
     }
-    onezip_formats::is_nested_candidate(&only.path.to_string_lossy()).then(|| out.join(&only.path))
+    nested_name(&only.path.to_string_lossy()).then(|| out.join(&only.path))
+}
+
+/// 解出来只有这一个文件时，要不要看看能不能接着解开它（名字像视频的还要看内容）。
+pub(crate) fn nested_name(name: &str) -> bool {
+    onezip_formats::is_nested_candidate(name) || onezip_formats::may_hide_archive(name)
 }
 
 fn check_space(job: &Job, out: &Path, resuming: bool, keep_free: u64, keep: bool) -> Result<()> {

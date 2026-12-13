@@ -64,20 +64,27 @@ impl std::error::Error for Stopped {}
 
 // ---- 输入流 ----
 
-/// 给 7z.dll 读的文件。`zero` 里的区间按全零返回（边解边删时这些地方已经打洞释放）。
+/// 给 7z.dll 读的文件，从 `base` 起（藏在视频后面的压缩包从它的开头算，见 [`crate::embedded`]）。
 #[implement(IInStream, ISequentialInStream)]
 struct InStream {
     inner: Mutex<(Src, u64)>,
     len: u64,
+    base: u64,
 }
 
 impl InStream {
     fn open(path: &Path) -> Result<IInStream> {
-        let file = Src::open(path)?;
-        let len = file.len()?;
+        Self::open_at(path, 0)
+    }
+
+    fn open_at(path: &Path, base: u64) -> Result<IInStream> {
+        let mut file = Src::open(path)?;
+        let len = file.len()?.saturating_sub(base);
+        file.seek(SeekFrom::Start(base))?;
         Ok(InStream {
             inner: Mutex::new((file, 0)),
             len,
+            base,
         }
         .into())
     }
@@ -113,7 +120,7 @@ impl IInStream_Impl for InStream_Impl {
         if target < 0 {
             return HRESULT(0x8007_0083_u32 as i32); // ERROR_NEGATIVE_SEEK
         }
-        if file.seek(SeekFrom::Start(target as u64)).is_err() {
+        if file.seek(SeekFrom::Start(self.base + target as u64)).is_err() {
             return E_FAIL;
         }
         *pos = target as u64;
@@ -192,6 +199,8 @@ pub struct Archive {
     pub arc: IInArchive,
     pub format: String,
     pub items: Vec<Item>,
+    /// 压缩包在文件里的起点：通常是 0，藏在视频后面时是视频的长度。
+    pub base: u64,
 }
 
 /// 文件扩展名（小写），`a.tar.gz` 给 `gz`。
@@ -201,10 +210,29 @@ fn extension(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 用 7z.dll 打开。先试扩展名对应的处理器，打不开再试其余的。
+/// 用 7z.dll 打开。先试扩展名对应的处理器，打不开再试其余的；
+/// 都不行时看看是不是藏在一段视频后面（见 [`crate::embedded`]），是就从压缩包的开头打开。
 pub fn open(path: &Path, password: Option<String>) -> Result<Archive> {
     let lib = library()?;
-    let ext = extension(path);
+    if let Some(arc) = open_with(lib, path, 0, &extension(path), password.clone())? {
+        return Ok(arc);
+    }
+    if let Some(found) = crate::embedded::find(path) {
+        let ext = match found.kind {
+            crate::embedded::Kind::Zip => "zip",
+            crate::embedded::Kind::SevenZip => "7z",
+            crate::embedded::Kind::Rar => "rar",
+        };
+        if let Some(arc) = open_with(lib, path, found.offset, ext, password)? {
+            return Ok(arc);
+        }
+    }
+    bail!(t!("7z.dll 不认识这个文件，可能不是压缩包或已经损坏"))
+}
+
+/// 从 `base` 起按扩展名 `ext` 排好处理器的顺序逐个试。都打不开时返回 `None`。
+fn open_with(lib: &Library, path: &Path, base: u64, ext: &str, password: Option<String>) -> Result<Option<Archive>> {
+    let ext = ext.to_string();
     let mut order: Vec<&Handler> = lib.handlers.iter().filter(|h| h.extensions.contains(&ext)).collect();
     for h in &lib.handlers {
         // 这几种处理器几乎什么都能"打开"，只在扩展名对上时用。
@@ -217,7 +245,7 @@ pub fn open(path: &Path, password: Option<String>) -> Result<Archive> {
     let asked = Arc::new(AtomicBool::new(false));
     for h in order {
         let arc = lib.create(h)?;
-        let stream = InStream::open(path)?;
+        let stream = InStream::open_at(path, base)?;
         let cb: IArchiveOpenCallback = OpenCallback {
             password: password.clone(),
             asked: asked.clone(),
@@ -228,11 +256,12 @@ pub fn open(path: &Path, password: Option<String>) -> Result<Archive> {
         let hr = unsafe { arc.Open(stream.as_raw(), &max_check, cb.as_raw()) };
         if hr == S_OK {
             let items = read_items(&arc)?;
-            return Ok(Archive {
+            return Ok(Some(Archive {
                 arc,
                 format: h.name.clone(),
                 items,
-            });
+                base,
+            }));
         }
         unsafe {
             let _ = arc.Close();
@@ -242,7 +271,7 @@ pub fn open(path: &Path, password: Option<String>) -> Result<Archive> {
             return Err(if password.is_some() { anyhow!(BadPassword) } else { anyhow!(NeedPassword) });
         }
     }
-    bail!(t!("7z.dll 不认识这个文件，可能不是压缩包或已经损坏"))
+    Ok(None)
 }
 
 fn prop(arc: &IInArchive, index: u32, id: u32) -> PropVariant {

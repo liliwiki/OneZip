@@ -449,6 +449,9 @@ pub(crate) fn extract(
     }
 
     let arc = archive::open(archive_path, req.password.clone())?;
+    if in_place && arc.base != 0 {
+        bail!(t!("这个压缩包藏在别的文件后面，不能边解压边删除；请用保留原压缩包的方式解压"));
+    }
     // 拷一份条目信息：解完要先关掉 7z.dll 的文件句柄，才能删除压缩包。
     let items: Vec<archive::Item> = arc.items.iter().filter(|i| !i.skip).cloned().collect();
     let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
@@ -509,7 +512,7 @@ pub(crate) fn extract(
     let sole = {
         let mut files = items.iter().filter(|i| !i.is_dir);
         match (files.next(), files.next()) {
-            (Some(only), None) if onezip_formats::is_nested_candidate(&only.path) => {
+            (Some(only), None) if crate::local::nested_name(&only.path) => {
                 journal.target(only.index, &only.path)
             }
             _ => None,

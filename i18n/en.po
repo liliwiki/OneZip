@@ -1993,6 +1993,9 @@ msgstr "The disk flush thread failed"
 msgid "这种格式不能边解压边删除；请用保留原压缩包的方式解压"
 msgstr "This format can't be extracted while deleting; extract it while keeping the archive"
 
+msgid "这个压缩包藏在别的文件后面，不能边解压边删除；请用保留原压缩包的方式解压"
+msgstr "This archive is hidden behind another file, so it can't be extracted while deleting; extract it while keeping the archive"
+
 msgid "读不懂这个压缩包的结构，不能边解边删；请用保留原压缩包的方式解压"
 msgstr "Can't read this archive's layout, so it can't be extracted while deleting; extract it while keeping the archive"
 

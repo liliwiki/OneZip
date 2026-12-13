@@ -14,6 +14,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - The browse window's list looks like File Explorer's details view: the same columns and widths (Name, Date modified, Type, Size), a plain header with separators and a sort arrow, 24px rows with a 4px gap, the system's file icons and type names, dates in the system's short date and time format, sizes in KB like Explorer, Explorer's hover and selection colors in light and dark mode, "This folder is empty." in an empty folder, and a status bar like "61 items | 2 items selected 69 bytes".
 
+### Fixed
+
+- Archives disguised as videos, as shared on cloud drives, extract again: a zip, 7z or RAR placed after an MP4 (with more data after it, sometimes named .zip, sometimes .mp4) opens in the browse window and when keeping the archive, where 7z.dll used to say it doesn't recognize the file. With "extract a single archive inside" on, such layers are unpacked one after another (video + zip holding a video + zip holding a .7z or `.7z.tmp`), each middle file is deleted, and the result points to the innermost contents. A single real video inside an archive is left alone.
+
 ## [0.3.2] - 2026-12-05
 
 ### Added

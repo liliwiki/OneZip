@@ -84,10 +84,17 @@ pub fn in_place(name: &str) -> bool {
     }
 }
 
-/// 解出来只有这一个文件时，要不要接着解开它。
+/// 解出来只有这一个文件时，要不要接着解开它。打包工具留下的 `.tmp`（如 `A1224.7z.tmp`）也算。
 pub fn is_nested_candidate(name: &str) -> bool {
     let lower = file_name(name).to_ascii_lowercase();
+    let lower = lower.strip_suffix(".tmp").unwrap_or(&lower);
     NESTED.iter().any(|e| lower.ends_with(e))
+}
+
+/// 网盘上常见的"伪装成视频"：压缩包接在一段 MP4 后面，名字是 .mp4。
+/// 解出来只有这样一个文件时值得看看内容（见 onezip-core 的 `embedded`），名字本身说明不了什么。
+pub fn may_hide_archive(name: &str) -> bool {
+    matches!(ext(name).as_str(), "mp4" | "m4v" | "mov")
 }
 
 /// 路径的最后一段。`\` 和 `/` 都算分隔符。
@@ -194,5 +201,9 @@ mod tests {
         assert!(is_nested_candidate("inner.tar"));
         assert!(is_nested_candidate("a/b/inner.TAR.GZ"));
         assert!(!is_nested_candidate("disk.iso"));
+        assert!(is_nested_candidate("A1224.7z.tmp"));
+        assert!(!is_nested_candidate("notes.tmp"));
+        assert!(may_hide_archive("教程-_1.MP4"));
+        assert!(!may_hide_archive("a.zip"));
     }
 }
