@@ -36,14 +36,28 @@ fn name(path: &Path) -> String {
 }
 
 pub(crate) fn local(archive: &Path, req: &ExtractRequest) -> Local {
+    if cfg!(windows) && !req.joined.is_empty() {
+        return Local::SevenZip(archive.to_path_buf());
+    }
     match onezip_formats::engine(&name(archive)) {
         Engine::Peel => Local::Peel,
         Engine::SevenZip if cfg!(windows) => Local::SevenZip(archive.to_path_buf()),
         _ => match keep_with_7z(archive, req) {
             Some(primary) => Local::SevenZip(primary),
+            None if hidden_for_7z(archive, req) => Local::SevenZip(archive.to_path_buf()),
             None => Local::HatchZip,
         },
     }
+}
+
+/// 名字不像压缩包、里面藏着压缩包（见 [`crate::embedded`]）时要不要交给 7z.dll：
+/// 保留原文件时和 zip 一样用 7z.dll；藏着的是 7z / RAR 时 hatchzip-core 打不开（它只认开头就是
+/// 压缩包的），也交给 7z.dll，边解边删的请求由它拒绝。藏着的 zip 边解边删仍交给 hatchzip-core。
+fn hidden_for_7z(archive: &Path, req: &ExtractRequest) -> bool {
+    cfg!(windows)
+        && !onezip_formats::is_archive(&name(archive))
+        && crate::embedded::find(archive)
+            .is_some_and(|e| req.keep_source || e.kind != crate::embedded::Kind::Zip)
 }
 
 pub(crate) fn url(url: &str) -> Url {

@@ -34,7 +34,7 @@ pub struct Entry {
 /// 列出压缩包内容，不做任何改动。
 pub fn list(archive: &Path, password: Option<String>) -> Result<Vec<Entry>> {
     #[cfg(windows)]
-    if onezip_formats::engine(&archive.to_string_lossy()) == onezip_formats::Engine::SevenZip {
+    if read_with_7z(archive) {
         return crate::sevenzip::list(archive, password);
     }
     let job = match open(archive, Output::Default, false, password)?.0 {
@@ -58,10 +58,12 @@ pub fn list(archive: &Path, password: Option<String>) -> Result<Vec<Entry>> {
 /// 完整校验压缩包（解码一遍、核对校验和），不写出任何文件。
 pub fn test(archive: &Path, password: Option<String>, observer: Observer) -> Result<()> {
     #[cfg(windows)]
-    if onezip_formats::engine(&archive.to_string_lossy()) == onezip_formats::Engine::SevenZip {
+    if read_with_7z(archive) {
         return crate::sevenzip::test(archive, password, observer);
     }
-    let job = match open(archive, Output::Default, false, password)?.0 {
+    let opened = open(archive, Output::Default, false, password);
+    let opened = opened.map_err(|e| not_an_archive(archive, &ExtractRequest::default(), e))?;
+    let job = match opened.0 {
         State::Fresh(job, _) => job,
         _ => bail!(t!("这个压缩包正解到一半，不能测试；继续解压即可完成")),
     };
@@ -72,6 +74,16 @@ pub fn test(archive: &Path, password: Option<String>, observer: Observer) -> Res
     let o = observer.clone();
     job.verify(&move |n| o(Event::Progressed(n)))
         .context(t!("压缩包已损坏"))
+}
+
+/// 只读（列出、测试）时交给 7z.dll：7z.dll 的格式，以及藏在别的文件里的 7z / RAR
+/// （hatchzip-core 只认开头就是压缩包的；藏着的 zip 它能读）。
+#[cfg(windows)]
+fn read_with_7z(archive: &Path) -> bool {
+    let name = archive.to_string_lossy();
+    onezip_formats::engine(&name) == onezip_formats::Engine::SevenZip
+        || (!onezip_formats::is_archive(&name)
+            && crate::embedded::find(archive).is_some_and(|e| e.kind != crate::embedded::Kind::Zip))
 }
 
 /// 请求里的输出目录是谁定的。`Smart` 时它是界面按压缩包名字在所选文件夹里算出来的子文件夹，
@@ -114,13 +126,20 @@ pub(crate) fn extract(
     stop: &Arc<AtomicBool>,
     confirm: &mut dyn FnMut(&Confirm) -> bool,
 ) -> Result<Outcome> {
+    if !req.joined.is_empty() && !cfg!(windows) {
+        bail!(t!("几个文件接起来解压只支持 Windows"));
+    }
     if crate::route::local(archive, req) == Local::Peel {
         return crate::remote::extract_file(archive, req, observer, stop, confirm);
     }
-    let (outcome, nested) = extract_any(archive, req, observer.clone(), stop, confirm)?;
+    let (outcome, nested) = extract_any(archive, req, observer.clone(), stop, confirm).map_err(|e| not_an_archive(archive, req, e))?;
     let Outcome::Finished { mut output, warning } = outcome else {
         return Ok(outcome);
     };
+    // 每次只解一层：解出来的文件里又藏着压缩包时只提醒，让用户自己决定要不要接着解。
+    if let Some(hidden) = sole_file(&output).filter(|f| crate::embedded::find(f).is_some()) {
+        observer(Event::Note(t!("解出的 {} 里还藏着压缩包，可以右键它继续解压", hidden.file_name().unwrap_or_default().to_string_lossy())));
+    }
     if !req.nested {
         return Ok(Outcome::Finished { output, warning });
     }
@@ -129,7 +148,6 @@ pub(crate) fn extract(
     let mut inner = nested;
     let mut depth = 0;
     while let Some(next) = inner.take() {
-        let Some(next) = real_name(next) else { break };
         depth += 1;
         if depth > MAX_NESTED {
             observer(Event::Note(t!("嵌套超过 {} 层，停止继续拆包", MAX_NESTED)));
@@ -162,28 +180,30 @@ pub(crate) fn extract(
     Ok(Outcome::Finished { output, warning })
 }
 
-/// 解出来唯一的那个文件要接着解开时，返回它该用的路径；不该解开时返回 `None`。
-///
-/// 名字像视频的只有真藏着压缩包时才解开（见 [`crate::embedded`]）。中间包会被删掉，所以先改回
-/// 真正的扩展名（`A1224.7z.tmp` → `A1224.7z`，藏着 zip 的 `教程_1.mp4` → `教程_1.zip`），
-/// 里面不止一项时新建的文件夹才不会叫 `A1224.7z.tmp-extracted`。改不了名就用原名。
-fn real_name(path: PathBuf) -> Option<PathBuf> {
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    let renamed = if onezip_formats::is_nested_candidate(&name) {
-        let stem = name.len().checked_sub(".tmp".len()).filter(|&n| name[n..].eq_ignore_ascii_case(".tmp"));
-        stem.map(|n| path.with_file_name(&name[..n]))
-    } else {
-        let ext = match crate::embedded::find(&path)?.kind {
-            crate::embedded::Kind::Zip => "zip",
-            crate::embedded::Kind::SevenZip => "7z",
-            crate::embedded::Kind::Rar => "rar",
-        };
-        Some(path.with_extension(ext))
-    };
-    match renamed {
-        Some(to) if std::fs::symlink_metadata(&to).is_err() && std::fs::rename(&path, &to).is_ok() => Some(to),
-        _ => Some(path),
+/// 名字不像压缩包、开头也不是压缩包、里面也没藏着压缩包的文件打不开时，直接这么说，
+/// 而不是转述引擎"读不懂这个 zip"之类的话。
+fn not_an_archive(archive: &Path, req: &ExtractRequest, e: anyhow::Error) -> anyhow::Error {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    if crate::needs_password(&e)
+        || crate::same_names(&e).is_some()
+        || !req.joined.is_empty()
+        || onezip_formats::is_archive(&name)
+        || crate::embedded::starts_as_archive(archive)
+        || crate::embedded::find(archive).is_some()
+    {
+        return e;
     }
+    anyhow::anyhow!(t!("{} 不是压缩包，里面也没有找到藏着的压缩包", name))
+}
+
+/// `output` 是一个文件，或是只有一个文件的文件夹时返回那个文件。
+fn sole_file(output: &Path) -> Option<PathBuf> {
+    if output.is_file() {
+        return Some(output.to_path_buf());
+    }
+    let mut entries = std::fs::read_dir(output).ok()?;
+    let only = entries.next()?.ok()?;
+    (entries.next().is_none() && only.file_type().ok()?.is_file()).then(|| only.path())
 }
 
 /// 解一个包（引擎见 [`crate::route`]）。完成时另外返回"解出来唯一的那个文件，如果它是压缩包"。
@@ -351,12 +371,7 @@ fn sole_archive(job: &Job, out: &Path) -> Option<PathBuf> {
     if files.next().is_some() || !matches!(only.kind, Kind::File) {
         return None;
     }
-    nested_name(&only.path.to_string_lossy()).then(|| out.join(&only.path))
-}
-
-/// 解出来只有这一个文件时，要不要看看能不能接着解开它（名字像视频的还要看内容）。
-pub(crate) fn nested_name(name: &str) -> bool {
-    onezip_formats::is_nested_candidate(name) || onezip_formats::may_hide_archive(name)
+    onezip_formats::is_nested_candidate(&only.path.to_string_lossy()).then(|| out.join(&only.path))
 }
 
 fn check_space(job: &Job, out: &Path, resuming: bool, keep_free: u64, keep: bool) -> Result<()> {

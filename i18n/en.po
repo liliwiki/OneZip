@@ -1993,8 +1993,35 @@ msgstr "The disk flush thread failed"
 msgid "这种格式不能边解压边删除；请用保留原压缩包的方式解压"
 msgstr "This format can't be extracted while deleting; extract it while keeping the archive"
 
-msgid "这个压缩包藏在别的文件后面，不能边解压边删除；请用保留原压缩包的方式解压"
-msgstr "This archive is hidden behind another file, so it can't be extracted while deleting; extract it while keeping the archive"
+msgid "这个压缩包藏在别的文件里，不能边解压边删除；请用保留原压缩包的方式解压"
+msgstr "This archive is hidden inside another file, so it can't be extracted while deleting; extract it while keeping the file"
+
+msgid "几个文件接起来解压时不能边解压边删除；请用保留原压缩包的方式解压"
+msgstr "Files joined into one archive can't be extracted while deleting; extract them while keeping the files"
+
+msgid "这几个文件按文件名顺序接起来不是一个 7z.dll 认识的压缩包"
+msgstr "Joined in file name order, these files don't form an archive 7z.dll recognizes"
+
+msgid "接在它后面的其余几段（用户自己拆开的分卷），按给出的顺序首尾相接当成一个压缩包；隐含 --keep"
+msgstr "The other parts that follow it (volumes split by hand), joined end to end in the given order as one archive; implies --keep"
+
+msgid "作为分卷一起解压"
+msgstr "Extract together as volumes"
+
+msgid "解压 {} 等 {} 个分卷"
+msgstr "Extract {} and the rest of {} volumes"
+
+msgid "几个文件接起来解压只支持 Windows"
+msgstr "Joining several files into one archive works only on Windows"
+
+msgid "解出的 {} 里还藏着压缩包，可以右键它继续解压"
+msgstr "{} that was extracted hides another archive; right-click it to extract that too"
+
+msgid "{} 不是压缩包，里面也没有找到藏着的压缩包"
+msgstr "{} isn't an archive, and no archive was found hidden inside it"
+
+msgid "没有要解压的文件"
+msgstr "There are no files to extract"
 
 msgid "读不懂这个压缩包的结构，不能边解边删；请用保留原压缩包的方式解压"
 msgstr "Can't read this archive's layout, so it can't be extracted while deleting; extract it while keeping the archive"

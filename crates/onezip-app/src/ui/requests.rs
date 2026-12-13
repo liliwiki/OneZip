@@ -43,6 +43,27 @@ pub(super) fn handle(app: &Rc<App>, req: Request, external: bool) {
                 extract(app, paths, placement, ask_folder, delete, external);
             }
         }
+        Action::ExtractJoined => {
+            let mut parts = req.paths;
+            onezip_core::sort_parts(&mut parts);
+            let s = app.settings.borrow().clone();
+            if let [first, rest @ ..] = parts.as_slice() {
+                let r = ExtractRequest {
+                    source: Source::Local(first.clone()),
+                    joined: rest.to_vec(),
+                    placement: Placement::Smart,
+                    keep_source: true,
+                    keep_free: 512 << 20,
+                    nested: s.nested,
+                    conflict: conflict(&s),
+                    ..Default::default()
+                };
+                ids.push(app.tasks.add(
+                    t!("解压 {} 等 {} 个分卷", file_name(first), parts.len()),
+                    Kind::Extract(r, None),
+                ));
+            }
+        }
         Action::Test => {
             for path in req.paths {
                 ids.push(app.tasks.add(

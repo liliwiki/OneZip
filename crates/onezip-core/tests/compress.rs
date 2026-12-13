@@ -253,12 +253,12 @@ fn disguise(inner: &Path, name: &str, out: &Path) {
 }
 
 #[test]
-fn archive_hidden_behind_a_video_is_unpacked_layer_by_layer() {
+fn archive_hidden_in_a_video_is_unpacked_one_layer_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let src = source_tree(&dir.path().join("src"), "资料");
     let seven = dir.path().join("a.7z");
     onezip_core::compress(&CompressRequest::new(vec![src], seven.clone(), Format::SevenZ), quiet(), &stop()).unwrap();
-    // 视频 + zip（里面是 A1224.7z.tmp），外面再套一层：视频 + zip（里面是 课程_1.mp4）。
+    // 视频 + zip（里面是 课程_1.mp4，它又是视频 + zip，里面是 A1224.7z.tmp）。
     let middle = dir.path().join("middle.mp4");
     disguise(&seven, "A1224.7z.tmp", &middle);
     let outer = dir.path().join("课程_1.zip");
@@ -266,6 +266,13 @@ fn archive_hidden_behind_a_video_is_unpacked_layer_by_layer() {
 
     for keep_source in [true, false] {
         let out = dir.path().join(format!("out-{keep_source}"));
+        let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let n = notes.clone();
+        let observer: Observer = Arc::new(move |e| {
+            if let Event::Note(s) = e {
+                n.lock().unwrap().push(s);
+            }
+        });
         let req = ExtractRequest {
             source: Source::Local(outer.clone()),
             output: Some(out.clone()),
@@ -274,15 +281,73 @@ fn archive_hidden_behind_a_video_is_unpacked_layer_by_layer() {
             keep_free: 0,
             ..Default::default()
         };
-        let Outcome::Finished { output, .. } = onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap() else {
-            panic!("没有解完");
-        };
-        assert_eq!(common::read_tree(&out.join("资料")), common::sample_files());
-        assert_eq!(output, out.join("资料"), "报告的是最里面那层解出的东西");
-        let left: Vec<_> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(left, ["资料"], "中间包应已删除");
+        onezip_core::extract(&req, observer, &stop(), &mut |_| true).unwrap();
+        // 只解一层：得到里面那个"视频"，并提醒它里面还藏着压缩包。
+        assert_eq!(fs::read(out.join("课程_1.mp4")).unwrap(), fs::read(&middle).unwrap());
+        assert!(notes.lock().unwrap().iter().any(|n| n.contains("课程_1.mp4")), "{:?}", notes.lock().unwrap());
         assert_eq!(outer.exists(), keep_source);
+        if !keep_source {
+            continue;
+        }
+        // 再解一层（用户右键它）：得到 A1224.7z.tmp，名字不像压缩包但开头就是 7z，也能接着解。
+        let req = ExtractRequest {
+            source: Source::Local(out.join("课程_1.mp4")),
+            output: Some(out.join("2")),
+            keep_source: true,
+            keep_free: 0,
+            ..Default::default()
+        };
+        onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap();
+        let req = ExtractRequest {
+            source: Source::Local(out.join("2").join("A1224.7z.tmp")),
+            output: Some(out.join("3")),
+            keep_source: true,
+            keep_free: 0,
+            ..Default::default()
+        };
+        onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap();
+        assert_eq!(common::read_tree(&out.join("3").join("资料")), common::sample_files());
     }
+}
+
+/// 图片后面接 zip（"图种"）：不管外壳是什么，zip 都从末尾的目录找到。
+#[test]
+fn zip_hidden_behind_a_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source_tree(&dir.path().join("src"), "资料");
+    let zip = dir.path().join("a.zip");
+    onezip_core::compress(&CompressRequest::new(vec![src], zip.clone(), Format::Zip), quiet(), &stop()).unwrap();
+    let mut pic = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 1, 2, 0xFF, 0xDA, 0, 2, 0x11, 0xFF, 0x00, 0xFF, 0xD9];
+    pic.extend(fs::read(&zip).unwrap());
+    let jpg = dir.path().join("图.jpg");
+    fs::write(&jpg, pic).unwrap();
+    let out = dir.path().join("out");
+    let req = ExtractRequest {
+        source: Source::Local(jpg),
+        output: Some(out.clone()),
+        keep_source: true,
+        keep_free: 0,
+        ..Default::default()
+    };
+    onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap();
+    assert_eq!(common::read_tree(&out.join("资料")), common::sample_files());
+}
+
+/// 什么都没藏的普通文件：直接说不是压缩包。
+#[test]
+fn a_plain_file_says_it_is_not_an_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let txt = dir.path().join("说明.txt");
+    fs::write(&txt, "就是一段文字").unwrap();
+    let req = ExtractRequest {
+        source: Source::Local(txt.clone()),
+        keep_source: true,
+        keep_free: 0,
+        ..Default::default()
+    };
+    let e = onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap_err();
+    assert!(format!("{e:#}").contains("说明.txt"), "{e:#}");
+    assert!(txt.exists());
 }
 
 /// 只有一个真正的视频时不去拆它。

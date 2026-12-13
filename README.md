@@ -45,6 +45,8 @@ Requires Windows 10 or 11 (x64).
 | Extract while deleting the archive | Frees the archive's space batch by batch during extraction, so it needs far less free space than the archive itself; resumes after a power cut or crash. Works for every format above except disk images and installers (dmg, vhd, vhdx, vmdk, vdi, qcow2, msi, chm, and similar), whose layout doesn't allow it | HatchZip (also for zip, 7z, rar), Peel, OneZip |
 | Extract while downloading | Parallel ranged downloads, extracts data as it arrives, releases used data right away, resumes after interruption. Works for every format above, including password-protected zip, 7z, and rar; disk images and installers release the downloaded data only when extraction finishes | Peel, OneZip |
 | Smart extraction | Puts a single top-level item next to the archive, otherwise extracts into a folder named after it; can unpack nested archives too | OneZip |
+| Hidden archives | Finds an archive hidden inside another file ("图种", or an archive disguised as a video on a cloud drive) and extracts it without renaming: a zip behind any file, a 7z or RAR right after a JPEG, PNG, GIF, MP4/MOV, BMP or RIFF file. One layer at a time; OneZip says when what came out still hides an archive | OneZip |
+| Volumes split by hand | Several selected files joined end to end in file name order and extracted as one archive, whatever they are named (keeps the files) | OneZip, 7-Zip (7z.dll) |
 | Browse | A window in the style of 7-Zip's file manager: go through folders, open a file with its default program, extract the selected items, drag items into Explorer. Opens from "Open archive…" in the main window or by double-clicking an associated archive | 7-Zip (7z.dll) |
 | Saved passwords | "Remember this password" in the password prompt; saved passwords are encrypted with DPAPI for the current Windows user and tried before OneZip asks | OneZip |
 | List, test, checksums | CRC-32, CRC-64, MD5, SHA-1, SHA-256, SHA-512 for files and folders | OneZip, HatchZip |
@@ -54,13 +56,14 @@ Requires Windows 10 or 11 (x64).
 Right-clicking an archive shows these items in the OneZip submenu:
 
 - Smart extract / Extract to "name\" / Extract here / Extract files…
+- Extract together as volumes (two or more files selected; Windows 11 menu only)
 - Extract, then delete the archive / Extract while deleting the archive
 - Test archive
 - Add to archive… / Add to "name.7z" / Add to "name.zip"
 - CRC-32 / MD5 / SHA-256 / Checksums (all algorithms)
 
 Notes:
-- "Extract while deleting the archive" appears only for formats that support it. Other files and folders show only the compression and checksum items.
+- Like 7-Zip, the extract items and "Test archive" appear on every file, since a picture or video may hide an archive; OneZip says so when it finds none. "Extract, then delete" and "Extract while deleting" appear only on archives, the latter only for formats that support it. Folders show only the compression and checksum items.
 - Settings → Context menu can hide any item or turn the whole menu off. MD5 is hidden by default.
 - Each operation opens its own progress window with elapsed time, time left, and speed; it can be paused or cancelled and closes when done. The main window appears only when you open OneZip directly.
 

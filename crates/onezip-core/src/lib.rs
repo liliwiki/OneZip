@@ -11,6 +11,7 @@
 pub mod browse;
 pub mod compress;
 mod embedded;
+mod joined;
 pub mod hash;
 pub mod http;
 mod local;
@@ -45,6 +46,33 @@ pub fn archive_volumes(path: &Path) -> Vec<PathBuf> {
         out.push(path.to_path_buf());
     }
     out
+}
+
+/// 把要接起来解压的几个文件排成分卷的顺序：按文件名，数字按大小比（`图2` 在 `图10` 前面）。
+pub fn sort_parts(parts: &mut [PathBuf]) {
+    parts.sort_by_cached_key(|p| natural_key(p));
+}
+
+/// 文件名拆成文字和数字交替的段，数字按数值比，文字不分大小写。
+fn natural_key(path: &Path) -> Vec<(String, u128)> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let mut key = Vec::new();
+    let mut text = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            let mut n = c.to_digit(10).unwrap() as u128;
+            while let Some(d) = chars.peek().and_then(|d| d.to_digit(10)) {
+                n = n.saturating_mul(10).saturating_add(d as u128);
+                chars.next();
+            }
+            key.push((std::mem::take(&mut text), n));
+        } else {
+            text.push(c);
+        }
+    }
+    key.push((text, 0));
+    key
 }
 
 /// 能边解压边删除原压缩包的格式（按扩展名）。前端据此决定是否显示"边解压边删除压缩包"。
@@ -184,6 +212,9 @@ pub struct ExtractRequest {
     pub nested: bool,
     /// 边下载边解压同时用的连接数；0 用默认值（8）。
     pub connections: u32,
+    /// 用户自己拆开的分卷：接在 `source`（第一段）后面的其余几段，按顺序首尾相接当成一个压缩包。
+    /// 只能保留原文件解压，只在 Windows 上（7z.dll）可用。
+    pub joined: Vec<PathBuf>,
 }
 
 /// 进度与提示，发给前端显示。
@@ -246,6 +277,15 @@ pub fn extract(
 
 #[cfg(test)]
 mod volume_tests {
+    #[test]
+    fn parts_sort_by_name_with_numbers() {
+        use std::path::PathBuf;
+        let mut v: Vec<PathBuf> = ["图10.jpg", "图2.jpg", "图1.jpg", "a.zip", "A.zip.002", "a.zip.001"].iter().map(PathBuf::from).collect();
+        super::sort_parts(&mut v);
+        let names: Vec<_> = v.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.zip", "a.zip.001", "A.zip.002", "图1.jpg", "图2.jpg", "图10.jpg"]);
+    }
+
     #[test]
     fn archive_volumes_lists_every_part() {
         let dir = tempfile::tempdir().unwrap();
