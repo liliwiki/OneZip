@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-16
+
 ### Added
 
 - Drag to select in the browse window, with the same rules as File Explorer's details view (taken from Wine's list view control and the Files app): each row starts after a small gap on the left and ends at the last column. Dragging from empty space (the gap before the rows, the space right of the last column, or below the last item) draws a selection box over the rows it touches; Ctrl+box toggles them, Shift+box adds them, and dragging past the top or bottom edge scrolls the list. Pressing anywhere on a row selects it, and dragging a row drags the selected items out to File Explorer.
@@ -115,7 +117,9 @@ First release.
 - Modified copy of Peel 0.8.0: WinZip AE-2 encrypted zip entries no longer fail the CRC check, and 7z archives with encrypted file names decrypt their header.
 - Modified copy of lzma-rust2 0.23: the multi-threaded encoders report progress and honour cancellation.
 
-[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/liliwiki/OneZip/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/liliwiki/OneZip/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/liliwiki/OneZip/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/liliwiki/OneZip/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/liliwiki/OneZip/compare/v0.1.0...v0.2.0
