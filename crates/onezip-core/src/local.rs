@@ -251,7 +251,7 @@ fn extract_one(
     let (job, journal, resuming) = match state {
         State::Orphan(mut journal) => {
             // 压缩包已经没了，但上次在收尾前中断：只差清理。
-            let warning = engine::finish_orphaned(&mut journal, &paths)?;
+            let warning = engine::finish_orphaned(&mut journal, &paths)?.warning;
             let outcome = Outcome::Finished {
                 output: journal.output,
                 warning,
@@ -424,7 +424,10 @@ fn run(
         keep_free,
     };
     match run.execute()? {
-        engine::Outcome::Finished(warning) => Ok(Outcome::Finished { output, warning }),
+        engine::Outcome::Finished(done) => Ok(Outcome::Finished {
+            output,
+            warning: done.warning,
+        }),
         engine::Outcome::Paused => Ok(Outcome::Paused),
     }
 }

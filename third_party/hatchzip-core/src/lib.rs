@@ -10,18 +10,37 @@
 //! Front ends start in [`session`]: locate an archive, open it (fresh or
 //! half-extracted), get a [`session::SpacePlan`], then hand a [`engine::Run`]
 //! the job. [`restore`] turns a half-extracted archive back into a normal
-//! one instead.
+//! one instead. [`pack`] goes the other way, a folder into a new ZIP.
+//! [`listing`] checks an archive known only from its index, before it is
+//! on disk.
 
 pub mod archive;
 mod chosen;
+mod download_mark;
 pub mod engine;
 mod folders;
 mod fsutil;
 pub mod journal;
+pub mod listing;
+pub mod pack;
 mod platform;
+pub mod renames;
 pub mod replace;
 pub mod restore;
+pub mod salvage;
 pub mod session;
 mod sfv;
+pub mod sha256;
+pub mod stream;
+pub mod support;
+pub mod writers;
 
 pub use engine::human;
+/// The unit the disk holding a path allocates files in, which the space
+/// plan rounds every file up to. Public for the command line's tests only.
+#[doc(hidden)]
+pub use fsutil::allocation_unit;
+pub use listing::one_line;
+/// A path as people should read it: without the `\\?\` prefix Windows paths
+/// carry inside the engine.
+pub use platform::shown_path;

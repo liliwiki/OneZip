@@ -33,9 +33,9 @@
 mod crypt;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_int, c_uint};
+use std::ffi::{OsString, c_int, c_uint};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -45,12 +45,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use unrar_ng_sys as native;
 
-use super::storage::{Part, Reader, Storage};
+use super::storage::{Part, Reader, Storage, volume_path};
 use super::{
-    Codec, Damaged, Format, Item, Kind, Opened, PasswordCheck, PasswordNeeded, Sink, Stream, Unit,
-    Worker, WrongPassword, is_symlink_mode, safe_path,
+    Codec, Damaged, Format, Item, Kind, MissingVolume, Opened, PasswordCheck, PasswordNeeded,
+    Proof, Sink, Stream, Unit, UnitDamaged, Worker, WrongChecksum, WrongPassword, is_symlink_mode,
+    safe_path,
 };
-use crate::platform;
+use crate::{engine, platform};
 
 pub use super::RAR as NAME;
 
@@ -85,6 +86,42 @@ impl std::error::Error for Unsupported {}
 
 fn unsupported(why: impl Into<String>) -> anyhow::Error {
     Unsupported(why.into()).into()
+}
+
+/// A volume's bytes end before what its headers say is there: a header
+/// that runs past the end of the file, data longer than what is left, or
+/// no end of archive header after the last one. Only raised where the end
+/// is the file's own, not where a resumed run cut it.
+#[derive(Debug)]
+struct Cut(&'static str);
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Cut {}
+
+fn cut(why: &'static str) -> anyhow::Error {
+    Cut(why).into()
+}
+
+/// The volume at this position does not belong with the ones before it:
+/// another set's volume under this set's name. Its message says how.
+#[derive(Debug)]
+struct Mismatch(usize, String);
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+fn mismatch(v: usize, why: String) -> anyhow::Error {
+    Mismatch(v, why).into()
 }
 
 /// The RAR 5 password check value of an encrypted file: 64 bits derived from
@@ -126,6 +163,7 @@ fn rar_password(password: &str) -> String {
 
 /// What the headers of one file say, in one volume. A file that spans
 /// volumes has one of these in each.
+#[derive(PartialEq)]
 struct Header {
     volume: usize,
     /// Where the header begins in the joined archive.
@@ -142,6 +180,9 @@ struct Header {
     encrypted: bool,
     check: Option<Check>,
     link: bool,
+    /// A RAR 5 redirection record: its type and the name it redirects to,
+    /// as stored.
+    redirect: Option<(u64, Vec<u8>)>,
     solid: bool,
     stored: bool,
     crc: Option<u32>,
@@ -150,11 +191,21 @@ struct Header {
     known: bool,
     mode: Option<u32>,
     mtime: Option<SystemTime>,
+    /// The header's bytes after its size, decrypted. What UnRAR reads of it
+    /// that the fields above leave out, such as a RAR 5 file's IV, its
+    /// encryption flags and a hash record, is in here, so two headers that
+    /// are equal say the same to UnRAR.
+    raw: Vec<u8>,
 }
 
 #[derive(Default)]
 struct Parsed {
     headers: Vec<Header>,
+    /// Every other header, where it begins in the joined archive and its
+    /// bytes as read and checked: the main and end headers, which carry the
+    /// volume flags, service headers and, in RAR 4, its `0x7A` and `0x7B`
+    /// blocks. UnRAR reads them on the way to a file's pieces.
+    others: Vec<(u64, Vec<u8>)>,
     /// Some volume says the archive is solid.
     solid: bool,
     /// The last volume read says more volumes follow.
@@ -183,12 +234,17 @@ impl Parsed {
     fn agree(&mut self, v: usize, encrypted: bool) -> Result<()> {
         match self.encrypted_headers {
             None => self.encrypted_headers = Some(encrypted),
-            Some(first) if first != encrypted => bail!(
-                "volume {} {} encrypted file names, and the first volume {}",
-                v + 1,
-                if encrypted { "has" } else { "does not have" },
-                if first { "does" } else { "does not" }
-            ),
+            Some(first) if first != encrypted => {
+                return Err(mismatch(
+                    v,
+                    format!(
+                        "volume {} {} encrypted file names, and the first volume {}",
+                        v + 1,
+                        if encrypted { "has" } else { "does not have" },
+                        if first { "does" } else { "does not" }
+                    ),
+                ));
+            }
             Some(_) => {}
         }
         Ok(())
@@ -211,9 +267,12 @@ struct File {
     encrypted: bool,
     check: Option<Check>,
     link: bool,
+    redirect: Option<(u64, Vec<u8>)>,
     solid: bool,
     stored: bool,
     crc: Option<u32>,
+    /// Every one of its headers records a CRC-32, which UnRAR checks.
+    crc_each: bool,
     dict: u64,
     known: bool,
     mode: Option<u32>,
@@ -233,16 +292,71 @@ impl File {
         let path = safe_path(&self.path_name()).ok_or_else(|| {
             anyhow!(
                 "'{}' would be written outside the destination folder; extraction refused",
-                self.name
+                crate::one_line(&self.name)
             )
         })?;
+        let (kind, size) = match self.symlink() {
+            _ if self.dir => (Kind::Dir, 0),
+            Some(Symlink::Named(target)) => (Kind::Symlink, target.len() as u64),
+            Some(Symlink::InData) => (Kind::Symlink, self.size),
+            None => (Kind::File, self.size),
+        };
         Ok(Item {
             path,
-            size: if self.dir { 0 } else { self.size },
-            kind: if self.dir { Kind::Dir } else { Kind::File },
+            size,
+            kind,
             mode: self.mode,
             mtime: self.mtime,
         })
+    }
+
+    /// The symbolic link this file is, if it is one HatchZip makes. The
+    /// engine gets it as tar's links, the target as the item's data, and
+    /// makes it at the end under the same rules. A RAR 5 link names its
+    /// target in its redirection record: type 1 is a Unix link, type 2 a
+    /// Windows one, whose `\` becomes `/` as UnRAR turns it on Unix
+    /// (`ExtractUnixLink50`). A RAR 4 link is a Unix file whose mode says
+    /// so, and its data, stored as it is, is the target
+    /// (`ExtractUnixLink30`).
+    ///
+    /// Not hard links, file copies or junctions (types 4, 5 and 3), not a
+    /// Windows link to an absolute path (`\??\` in front, `/??/` since
+    /// RAR 5.1), which UnRAR 7 makes on Unix without that marker, as a
+    /// path relative to the link, and not an encrypted RAR 4 link or one
+    /// split across volumes: those are refused when the archive is opened.
+    fn symlink(&self) -> Option<Symlink> {
+        if !self.link || self.dir {
+            return None;
+        }
+        if self.rar5 {
+            let (kind @ (1 | 2), name) = self.redirect.as_ref()? else {
+                return None;
+            };
+            if *kind == 2 && (name.starts_with(b"\\??\\") || name.starts_with(b"/??/")) {
+                return None;
+            }
+            let target: Vec<u8> = if *kind == 2 {
+                name.iter()
+                    .map(|&b| if b == b'\\' { b'/' } else { b })
+                    .collect()
+            } else {
+                name.clone()
+            };
+            return (!target.is_empty()).then_some(Symlink::Named(target));
+        }
+        let whole = matches!(self.pieces.as_slice(), [(_, packed)] if *packed == self.size);
+        (!self.encrypted && whole && self.size > 0 && self.size <= MAX_LINK && self.crc.is_some())
+            .then_some(Symlink::InData)
+    }
+
+    /// The redirection type UnRAR reports for this file, which
+    /// [`check_with_unrar`] compares.
+    fn redirect_type(&self) -> c_uint {
+        match (&self.redirect, self.symlink()) {
+            (Some((kind, _)), _) => c_uint::try_from(*kind).unwrap_or(c_uint::MAX),
+            (None, Some(_)) => 1,
+            (None, None) => 0,
+        }
     }
 
     /// Whether UnRAR's name for this file extracts to the same place.
@@ -275,6 +389,37 @@ impl File {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Symlink {
+    /// RAR 5: the target, from the header.
+    Named(Vec<u8>),
+    /// RAR 4: the target is the file's data.
+    InData,
+}
+
+/// The most data a RAR 4 link may have: UnRAR makes no link of one with
+/// more (`MAXPATHSIZE` in `ExtractUnixLink30`), and HatchZip refuses it.
+const MAX_LINK: u64 = 0x10000;
+
+impl File {
+    /// Whether UnRAR reads the same link as HatchZip: the same redirection
+    /// type and, in RAR 5, the same name. UnRAR writes its separator for
+    /// `/` on Windows, so both are compared with `/`.
+    fn same_redirect(&self, s: &Session) -> bool {
+        if s.header.redir_type != self.redirect_type() {
+            return false;
+        }
+        let Some((_, ours)) = &self.redirect else {
+            return true;
+        };
+        let theirs = wide_to_string(&s.redir);
+        let ours = String::from_utf8_lossy(ours);
+        let slashes = |t: &str| t.replace(['\\', std::path::MAIN_SEPARATOR], "/");
+        // UnRAR cuts a name longer than its buffer.
+        ours.len() < NAME_ROOM / 2 && slashes(&theirs) == slashes(&ours)
+    }
+}
+
 fn clean_name(name: &str, rar5: bool) -> String {
     if rar5 {
         name.replace('\\', "_")
@@ -286,9 +431,81 @@ fn clean_name(name: &str, rar5: bool) -> String {
 struct Rar {
     storage: Arc<Storage>,
     password: Option<String>,
+    volumes: Option<Arc<SelectedVolumes>>,
     files: Vec<File>,
     solid: bool,
     rar4: bool,
+    /// Every file header as the archive was opened and checked, compared
+    /// with what the volumes hold before a failure is taken for damage.
+    headers: Vec<Header>,
+    /// Every other header as the archive was opened ([`Parsed::others`]),
+    /// compared the same way.
+    others: Vec<(u64, Vec<u8>)>,
+    /// Which file each volume's name named when the archive was opened,
+    /// by file ID and volume: see [`Rar::file_holds`].
+    ids: Vec<Option<(u64, u64)>>,
+}
+
+/// Which file is at `path` now, by file ID and volume. Size and times are
+/// left out: the run itself shortens a volume.
+fn file_at(path: &Path) -> Option<(u64, u64)> {
+    platform::path_identity(path)
+        .ok()
+        .map(|i| (i.file, i.volume))
+}
+
+/// [`file_at`] for every volume of the set, refused if the first volume's
+/// name no longer leads to the file the run holds open. Followed through a
+/// link, which a command that only reads the archive may be given.
+fn volume_ids(storage: &Storage) -> Result<Vec<Option<(u64, u64)>>> {
+    let parts = storage.parts();
+    let ids = parts.iter().map(|p| file_at(&p.path)).collect();
+    // A system that can't say which file a handle is says nothing here.
+    if let Ok(held) = storage.first_identity() {
+        let named = std::fs::File::open(&parts[0].path).and_then(|f| platform::file_identity(&f));
+        if !named.is_ok_and(|n| (n.file, n.volume) == (held.file, held.volume)) {
+            bail!(replaced(storage.primary()));
+        }
+    }
+    Ok(ids)
+}
+
+fn replaced(path: &Path) -> String {
+    format!(
+        "a volume of {} was replaced while it was being read. Nothing was modified. Run the \
+         command again once no other program changes the volumes",
+        path.display()
+    )
+}
+
+/// Lets the test suite replace a volume after the set's headers were
+/// parsed and before UnRAR checks it, with a copy that holds the same
+/// bytes: `HATCHZIP_RAR_SWAP=<volume file name>`. Only in a debug build,
+/// never in an extraction that keeps the archive, and only to a volume in
+/// the system's temporary folder, as [`flip_after_open`].
+fn swap_after_parse(storage: &Storage) {
+    if !cfg!(debug_assertions) || storage.protected() {
+        return;
+    }
+    let Some(name) = std::env::var_os("HATCHZIP_RAR_SWAP") else {
+        return;
+    };
+    let Some(part) = storage
+        .parts()
+        .iter()
+        .find(|p| p.path.file_name() == Some(&name))
+    else {
+        return;
+    };
+    let temp = std::env::temp_dir().canonicalize();
+    let at_path = part.path.canonicalize();
+    if !matches!((&temp, &at_path), (Ok(t), Ok(p)) if p.starts_with(t)) {
+        return;
+    }
+    let mut copy = part.path.clone().into_os_string();
+    copy.push(".swap");
+    let copy = PathBuf::from(copy);
+    let _ = std::fs::copy(&part.path, &copy).and_then(|_| std::fs::rename(&copy, &part.path));
 }
 
 pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> Result<Opened> {
@@ -307,9 +524,13 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
                 format: Box::new(Rar {
                     storage: storage.clone(),
                     password: password.map(str::to_string),
+                    volumes: None,
                     files: Vec::new(),
                     solid: false,
                     rar4: false,
+                    headers: Vec::new(),
+                    others: Vec::new(),
+                    ids: Vec::new(),
                 }),
                 units: Vec::new(),
                 tail_start: end,
@@ -318,6 +539,9 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
         bail!("{} is empty", storage.primary().display());
     }
 
+    // Which file each name names, before anything of the set is read, so a
+    // volume replaced while it is read is not taken for the one that was.
+    let ids = volume_ids(storage)?;
     let mut reader = storage.reader(None);
     let mut parsed = Parsed::default();
     for (v, part) in volumes.iter().enumerate() {
@@ -337,6 +561,13 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
             if e.is::<PasswordNeeded>() || e.is::<WrongPassword>() {
                 return Err(e);
             }
+            if e.is::<Cut>() {
+                return Err(Damaged(anyhow!(cut_short(&part.path, resuming))).into());
+            }
+            if let Some(m) = e.downcast_ref::<Mismatch>() {
+                let path = &volumes[m.0].path;
+                return Err(Damaged(anyhow!(another_set(path, m, resuming))).into());
+            }
             let e = if e.is::<Unsupported>() {
                 e
             } else {
@@ -346,6 +577,9 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
         }
     }
     if parsed.more && !resuming {
+        if let Some(expected) = volume_path(storage.primary(), volumes.len()) {
+            return Err(MissingVolume::new(expected).into());
+        }
         bail!(
             "{} is not the whole set: the last volume found says more follow. Put every volume \
              in one folder",
@@ -353,11 +587,29 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
         );
     }
 
-    let files = files(&parsed.headers, resuming).map_err(|e| anyhow::Error::new(Damaged(e)))?;
-    refuse_unsupported(&files)?;
+    let files = files(&parsed.headers, resuming).map_err(|e| {
+        let e = match e.downcast_ref::<Mismatch>() {
+            Some(m) => anyhow!(another_set(&volumes[m.0].path, m, resuming)),
+            None => e,
+        };
+        anyhow::Error::new(Damaged(e))
+    })?;
+    refuse_unsupported(&files, resuming)?;
+    refuse_bad_links(storage, &files)?;
     let solid = parsed.solid || files.iter().any(|f| f.solid);
 
-    check_with_unrar(&volumes[0].path, &files, password)?;
+    let selected = storage
+        .selected_volumes()
+        .then(|| SelectedVolumes::new(storage.parts()))
+        .transpose()?
+        .map(Arc::new);
+    swap_after_parse(storage);
+    check_with_unrar(&volumes[0].path, &files, password, selected.as_ref())?;
+    // UnRAR opened the volumes by their names; they must still name the
+    // files whose headers were parsed.
+    if volume_ids(storage)? != ids {
+        bail!(replaced(storage.primary()));
+    }
 
     let mut units = Vec::with_capacity(files.len());
     if solid {
@@ -386,9 +638,13 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
         format: Box::new(Rar {
             storage: storage.clone(),
             password: password.map(str::to_string),
+            volumes: selected,
             files,
             solid,
             rar4: parsed.rar4,
+            headers: parsed.headers,
+            others: parsed.others,
+            ids,
         }),
         units,
         // There is no central index, and every volume carries its own
@@ -397,29 +653,107 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
     })
 }
 
-/// What this build can't extract, refused before anything is touched.
-fn refuse_unsupported(files: &[File]) -> Result<()> {
-    if let Some(f) = files.iter().find(|f| f.link) {
+/// A volume that ends before its headers say it does. Only a fresh run
+/// found it before touching anything; a resumed one already cut what it
+/// extracted, so it says what lets the run go on instead.
+fn cut_short(path: &Path, resuming: bool) -> String {
+    let next = match resuming {
+        false => "Download it again. Nothing was modified",
+        true => "Put a whole copy of it in its place and run the same command again",
+    };
+    format!(
+        "{} is cut short, like a download that stopped early. {next}",
+        path.display()
+    )
+}
+
+/// A volume from another set, found by what its headers say. As with
+/// [`cut_short`], only a fresh run can say nothing was modified.
+fn another_set(path: &Path, why: &Mismatch, resuming: bool) -> String {
+    let next = match resuming {
+        false => "put the right volume in its place. Nothing was modified",
+        true => "put the right volume in its place and run the same command again",
+    };
+    format!("{} belongs to another set ({why}); {next}", path.display())
+}
+
+/// What this build can't extract, refused before anything is touched. A
+/// resumed run already cut what it extracted, so only a fresh one can say
+/// the archive was not modified; what is left opens in other tools once
+/// `restore` gives it an end.
+fn refuse_unsupported(files: &[File], resuming: bool) -> Result<()> {
+    let next = |tool: &str| {
+        if resuming {
+            format!("Run `hatchzip restore` on it, then {tool} can extract what is left")
+        } else {
+            format!("The archive was not modified; {tool} can extract it")
+        }
+    };
+    if let Some(f) = files.iter().find(|f| f.link && f.symlink().is_none()) {
         bail!(
-            "'{}' is a link or a file reference. RAR archives with links are not supported yet",
-            f.name
+            "'{}' is a hard link, a junction, a file reference, a Windows link to an absolute \
+             path, or an encrypted or split RAR 4 link. RAR archives with those are not \
+             supported yet; other symbolic links are. {}",
+            f.name,
+            next("WinRAR or unrar")
         );
     }
     if let Some(f) = files.iter().find(|f| !f.known) {
         bail!(
-            "'{}' is compressed with a RAR version this build of HatchZip cannot decode",
-            f.name
+            "'{}' is compressed with a RAR version this build of HatchZip cannot decode. {}",
+            f.name,
+            next("the latest WinRAR or unrar")
         );
     }
     if let Some(f) = files.iter().find(|f| f.dict > MAX_DICT) {
         bail!(
             "'{}' is compressed with a {} GB dictionary, which needs that much memory to extract. \
-             HatchZip extracts RAR archives with dictionaries of up to 4 GB",
+             HatchZip extracts RAR archives with dictionaries of up to 4 GB. {}",
             f.name,
-            f.dict >> 30
+            f.dict >> 30,
+            next("WinRAR 7 or unrar 7, on a computer with that much memory,")
         );
     }
     Ok(())
+}
+
+/// A link whose target the engine could not make at the end, refused now,
+/// before anything is touched, as tar's are ([`engine::link_target`]): by
+/// the end the archive bytes it came from are gone. A RAR 4 target is read
+/// from the volume for this. One that fails its CRC-32 is left to the
+/// extraction, which reports it as damage, so `--skip-damaged` can go
+/// past it.
+fn refuse_bad_links(storage: &Storage, files: &[File]) -> Result<()> {
+    let mut reader = storage.reader(None);
+    for f in files {
+        let target = match f.symlink() {
+            None => continue,
+            Some(Symlink::Named(target)) => target,
+            Some(Symlink::InData) => match read_link4(&mut reader, f)? {
+                Some(target) => target,
+                None => continue,
+            },
+        };
+        engine::link_target(Some(target)).with_context(|| {
+            format!(
+                "'{}' is a symbolic link that cannot be made, so the archive was not modified",
+                f.name
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The target of a RAR 4 link ([`Symlink::InData`]), or `None` if it fails
+/// the file's CRC-32.
+fn read_link4(reader: &mut Reader, f: &File) -> Result<Option<Vec<u8>>> {
+    let (at, len) = f.pieces[0];
+    reader.seek(SeekFrom::Start(at))?;
+    let mut target = vec![0; len as usize];
+    reader
+        .read_exact(&mut target)
+        .with_context(|| format!("reading the target of '{}'", f.name))?;
+    Ok((f.crc == Some(crc32fast::hash(&target))).then_some(target))
 }
 
 /// Joins the per-volume headers of files that span volumes into one entry
@@ -430,26 +764,36 @@ fn files(headers: &[Header], resuming: bool) -> Result<Vec<File>> {
     for h in headers {
         if h.before {
             let Some(at) = open.take() else {
-                bail!(
-                    "volume {} starts with the rest of '{}', but the volume before it does not \
-                     end with its start",
-                    h.volume + 1,
-                    h.name
-                );
+                return Err(mismatch(
+                    h.volume,
+                    format!(
+                        "volume {} starts with the rest of '{}', but the volume before it does \
+                         not end with its start",
+                        h.volume + 1,
+                        h.name
+                    ),
+                ));
             };
             let f = &mut files[at];
             if f.name != h.name || f.last + 1 != h.volume {
-                bail!("the volumes do not line up at '{}'", h.name);
+                return Err(mismatch(
+                    h.volume,
+                    format!("the volumes do not line up at '{}'", h.name),
+                ));
             }
             f.last = h.volume;
             f.pieces.push((h.data, h.packed));
+            f.crc_each &= h.crc.is_some();
             if h.after {
                 open = Some(at);
             }
             continue;
         }
         if open.is_some() {
-            bail!("the volumes do not line up before '{}'", h.name);
+            return Err(mismatch(
+                h.volume,
+                format!("the volumes do not line up before '{}'", h.name),
+            ));
         }
         files.push(File {
             first: h.volume,
@@ -463,9 +807,11 @@ fn files(headers: &[Header], resuming: bool) -> Result<Vec<File>> {
             encrypted: h.encrypted,
             check: h.check.clone(),
             link: h.link,
+            redirect: h.redirect.clone(),
             solid: h.solid,
             stored: h.stored,
             crc: h.crc,
+            crc_each: h.crc.is_some(),
             dict: h.dict,
             known: h.known,
             mode: h.mode,
@@ -497,7 +843,7 @@ struct Volume<'a> {
 impl Volume<'_> {
     fn read(&mut self, at: u64, n: u64) -> Result<Vec<u8>> {
         if at.checked_add(n).is_none_or(|e| e > self.live) {
-            bail!("a header runs past the end of the volume");
+            return Err(cut("a header runs past the end of the volume"));
         }
         self.r.seek(SeekFrom::Start(self.start + at))?;
         let mut buf = vec![0; n as usize];
@@ -514,7 +860,7 @@ impl Volume<'_> {
         if self.live < self.len {
             return Ok(true);
         }
-        bail!("the volume has no end of archive header")
+        Err(cut("the volume has no end of archive header"))
     }
 }
 
@@ -598,7 +944,12 @@ fn u16le(b: &[u8], at: usize) -> Result<u16> {
 }
 
 fn unknown_encryption() -> anyhow::Error {
-    unsupported("this RAR archive uses an encryption method this build of HatchZip cannot decode")
+    // Also met while `restore` rewrites a header, so it makes no claim about
+    // whether the archive was touched.
+    unsupported(
+        "this RAR archive uses an encryption method this build of HatchZip cannot decode; the \
+         latest WinRAR or unrar can extract it",
+    )
 }
 
 /// One RAR 5 header as stored at `pos`, checked against its checksum: the
@@ -619,7 +970,12 @@ fn read5(vol: &mut Volume, pos: u64, key: Option<&[u8; 32]>) -> Result<(Vec<u8>,
     let (crc, block, at, data_at) = match key {
         None => {
             let peek = vol.read(pos, 16.min(vol.live - pos))?;
-            let (crc, at, size) = size_of(&peek)?;
+            // Fewer bytes than a whole size field can take are left: one
+            // that does not parse from them is cut off, not damaged.
+            let (crc, at, size) = size_of(&peek).map_err(|e| match peek.len() < 16 {
+                true => cut("a header runs past the end of the volume"),
+                false => e,
+            })?;
             let block = vol.read(pos + 4, (at - 4) as u64 + size)?;
             (crc, block, at - 4, pos + at as u64 + size)
         }
@@ -672,7 +1028,7 @@ fn parse5(vol: &mut Volume, v: usize, password: Option<&str>, out: &mut Parsed) 
         let next = data_at
             .checked_add(data)
             .filter(|&n| n <= vol.len)
-            .ok_or_else(|| anyhow!("a header's data runs past the end of the volume"))?;
+            .ok_or_else(|| cut("a header's data runs past the end of the volume"))?;
         let extra_at = usize::try_from(extra)
             .ok()
             .and_then(|e| body.len().checked_sub(e))
@@ -683,18 +1039,27 @@ fn parse5(vol: &mut Volume, v: usize, password: Option<&str>, out: &mut Parsed) 
         if pos == 8 {
             out.agree(v, kind == 4)?;
         }
+        if kind != 2 {
+            out.others.push((vol.start + pos, block.clone()));
+        }
         match kind {
             1 => {
                 let archive = vint(body, &mut p)?;
-                if archive & 2 != 0 {
-                    let number = vint(body, &mut p)?;
-                    if number != v as u64 {
-                        bail!(
+                // The first volume omits its number, which is zero.
+                let number = if archive & 2 != 0 {
+                    vint(&body[..extra_at], &mut p)?
+                } else {
+                    0
+                };
+                if number != v as u64 {
+                    return Err(mismatch(
+                        v,
+                        format!(
                             "this is volume {} of its set, found in position {}",
-                            number + 1,
+                            u128::from(number) + 1,
                             v + 1
-                        );
-                    }
+                        ),
+                    ));
                 }
                 saw_main = true;
                 out.solid |= archive & 4 != 0;
@@ -708,6 +1073,7 @@ fn parse5(vol: &mut Volume, v: usize, password: Option<&str>, out: &mut Parsed) 
             }
             2 => {
                 let mut h = file5(v, flags, &body[p..extra_at], &body[extra_at..])?;
+                h.raw = body.to_vec();
                 h.start = vol.start + pos;
                 h.data = vol.start + data_at;
                 h.packed = data;
@@ -1003,6 +1369,7 @@ fn file5(v: usize, hflags: u64, b: &[u8], extra: &[u8]) -> Result<Header> {
     };
 
     let (mut encrypted, mut check, mut link) = (false, None, is_symlink_mode(mode));
+    let mut redirect = None;
     let mut e = 0;
     while e < extra.len() {
         let len = usize::try_from(vint(extra, &mut e)?).unwrap_or(usize::MAX);
@@ -1020,7 +1387,10 @@ fn file5(v: usize, hflags: u64, b: &[u8], extra: &[u8]) -> Result<Header> {
                 encrypted = true;
                 check = crypt5(&extra[e..end])?;
             }
-            5 => link = true,
+            5 => {
+                link = true;
+                redirect = redirect5(&extra[e..end])?;
+            }
             _ => {}
         }
         e = end;
@@ -1039,6 +1409,7 @@ fn file5(v: usize, hflags: u64, b: &[u8], extra: &[u8]) -> Result<Header> {
         encrypted,
         check,
         link,
+        redirect,
         solid: info & 0x40 != 0,
         stored: (info >> 7) & 7 == 0,
         crc,
@@ -1046,7 +1417,23 @@ fn file5(v: usize, hflags: u64, b: &[u8], extra: &[u8]) -> Result<Header> {
         known: version <= 1,
         mode,
         mtime,
+        raw: Vec::new(),
     })
+}
+
+/// A RAR 5 file's redirection record: its type and the name it redirects
+/// to. UnRAR ignores a record with an empty name, and so does HatchZip:
+/// the file stays a link it refuses.
+fn redirect5(r: &[u8]) -> Result<Option<(u64, Vec<u8>)>> {
+    let mut p = 0;
+    let kind = vint(r, &mut p)?;
+    let _flags = vint(r, &mut p)?;
+    let n = usize::try_from(vint(r, &mut p)?).unwrap_or(usize::MAX);
+    let name = p
+        .checked_add(n)
+        .and_then(|end| r.get(p..end))
+        .ok_or_else(|| anyhow!("a header's redirection record runs past its end"))?;
+    Ok((!name.is_empty()).then(|| (kind, name.to_vec())))
 }
 
 /// The encryption record of a RAR 5 file: its password check value, if it
@@ -1187,7 +1574,10 @@ fn parse4(vol: &mut Volume, v: usize, password: Option<&str>, out: &mut Parsed) 
         let next = end
             .checked_add(data)
             .filter(|&n| n <= vol.len)
-            .ok_or_else(|| anyhow!("a header's data runs past the end of the volume"))?;
+            .ok_or_else(|| cut("a header's data runs past the end of the volume"))?;
+        if kind != 0x74 {
+            out.others.push((vol.start + pos, block.clone()));
+        }
         match kind {
             0x73 => {
                 if saw_main {
@@ -1206,6 +1596,7 @@ fn parse4(vol: &mut Volume, v: usize, password: Option<&str>, out: &mut Parsed) 
             }
             0x74 => {
                 let mut h = file4(v, flags, &block)?;
+                h.raw = block.to_vec();
                 h.start = vol.start + pos;
                 h.data = vol.start + end;
                 h.packed = data;
@@ -1266,6 +1657,7 @@ fn file4(v: usize, flags: u16, b: &[u8]) -> Result<Header> {
         encrypted: flags & 4 != 0,
         check: None,
         link: is_symlink_mode(mode),
+        redirect: None,
         solid: flags & 0x10 != 0,
         stored: method == 0x30,
         crc: Some(crc),
@@ -1276,6 +1668,7 @@ fn file4(v: usize, flags: u16, b: &[u8]) -> Result<Header> {
         // The times are DOS local times, which can't be placed on the
         // timeline without the zone the archive was made in.
         mtime: None,
+        raw: Vec::new(),
     })
 }
 
@@ -1349,7 +1742,12 @@ fn decode_name(raw: &[u8]) -> String {
 /// What ends a restored set: an end of archive header, in the format of the
 /// volume `keep` falls in, saying no volume follows. Everything below `keep`
 /// is untouched files with their headers.
-pub fn closing(storage: &Storage, keep: u64) -> Result<Vec<u8>> {
+///
+/// A volume made with "Encrypt file names" gets its end header encrypted
+/// the way every other header of it is, so it needs `password`, which the
+/// caller has already proven by reading the headers with it. It is only
+/// used here, and never written anywhere.
+pub fn closing(storage: &Storage, keep: u64, password: Option<&str>) -> Result<Vec<u8>> {
     let part = storage
         .parts()
         .iter()
@@ -1363,36 +1761,93 @@ pub fn closing(storage: &Storage, keep: u64) -> Result<Vec<u8>> {
     r.seek(SeekFrom::Start(part.start))?;
     r.read_exact(&mut head)?;
     let sig = &head[..8];
-    // The end header would have to be encrypted with a key derived from the
-    // password, which restore does not take, and the restored set could not
-    // be checked without it either.
     let encrypted = if sig.starts_with(SIG5) {
         let mut at = 12;
         vint(&head, &mut at).and_then(|_| vint(&head, &mut at))? == 4
     } else {
         sig.starts_with(SIG4) && u16le(&head, 10)? & 0x80 != 0
     };
-    if encrypted {
-        bail!(
-            "{} has encrypted file names, and restore cannot rebuild such an archive. Run \
-             extract with the password to complete the extraction instead",
-            part.path.display()
-        );
-    }
+    let password = match (encrypted, password) {
+        (false, _) => None,
+        (true, Some(p)) => Some(p),
+        (true, None) => return Err(PasswordNeeded.into()),
+    };
     if sig.starts_with(SIG5) {
         // Size 3: type 5, no header flags, no end flags.
         let body = [3u8, 5, 0, 0];
         let mut out = crc32fast::hash(&body).to_le_bytes().to_vec();
         out.extend(body);
-        Ok(out)
+        let Some(password) = password else {
+            return Ok(out);
+        };
+        let mut vol = Volume {
+            r: &mut r,
+            start: part.start,
+            len: part.len,
+            live: (keep - part.start).min(part.len),
+        };
+        let (salt, count) = archive_key5(&mut vol, password)?;
+        let key = crypt::key5(&rar_password(password), &salt, count);
+        let iv: [u8; 16] = random()?;
+        out.resize(crypt::BLOCK as usize, 0);
+        crypt::encrypt5(&key, &iv, &mut out);
+        Ok([&iv[..], &out].concat())
     } else if sig.starts_with(SIG4) {
         let mut b = vec![0, 0, 0x7B, 0x00, 0x40, 7, 0];
         let crc = (crc32fast::hash(&b[2..]) & 0xFFFF) as u16;
         b[..2].copy_from_slice(&crc.to_le_bytes());
-        Ok(b)
+        let Some(password) = password else {
+            return Ok(b);
+        };
+        let salt: [u8; 8] = random()?;
+        let (key, iv) = crypt::key4(&utf16_raw(password), &salt);
+        b.resize(crypt::BLOCK as usize, 0);
+        crypt::encrypt4(&key, &iv, &mut b);
+        Ok([&salt[..], &b].concat())
     } else {
         bail!("{} is not a RAR volume", part.path.display())
     }
+}
+
+/// The salt and iteration count of the header key in the archive encryption
+/// header of a RAR 5 volume, right after its signature, with `password`
+/// checked against its check value where it has one.
+fn archive_key5(vol: &mut Volume, password: &str) -> Result<([u8; 16], u8)> {
+    let (block, at, _) = read5(vol, 8, None)?;
+    let body = &block[at..];
+    let mut p = 0;
+    let kind = vint(body, &mut p)?;
+    let flags = vint(body, &mut p)?;
+    let extra = if flags & 1 != 0 {
+        vint(body, &mut p)?
+    } else {
+        0
+    };
+    if flags & 2 != 0 {
+        vint(body, &mut p)?;
+    }
+    let extra_at = usize::try_from(extra)
+        .ok()
+        .and_then(|e| body.len().checked_sub(e))
+        .filter(|&e| e >= p)
+        .ok_or_else(|| anyhow!("a header's extra area is larger than the header"))?;
+    if kind != 4 {
+        bail!("the volume has no archive encryption header");
+    }
+    let (salt, count, check) = archive_crypt5(&body[p..extra_at])?;
+    if check.is_some_and(|c| !c.matches(password)) {
+        return Err(WrongPassword.into());
+    }
+    Ok((salt, count))
+}
+
+/// Bytes from the system's random source, for the IV or salt in front of a
+/// header restore encrypts. RAR itself puts fresh ones in front of every
+/// header.
+fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(|e| anyhow!("reading random bytes from the system: {e}"))?;
+    Ok(b)
 }
 
 // -- Decoding -------------------------------------------------------------
@@ -1413,7 +1868,7 @@ impl Format for Rar {
     /// it by, is bytes the engine can read and free itself.
     fn stream(&self, unit: &Unit) -> Result<Option<Stream>> {
         let f = &self.files[unit.key];
-        if self.solid || f.dir || f.encrypted || !f.stored || f.first != f.last {
+        if self.solid || f.dir || f.link || f.encrypted || !f.stored || f.first != f.last {
             return Ok(None);
         }
         let (Some(crc), [(data, packed)]) = (f.crc, f.pieces.as_slice()) else {
@@ -1440,6 +1895,47 @@ impl Format for Rar {
         })
     }
 
+    /// UnRAR checks each file itself and reports data that fails its
+    /// checksum or does not decode as `ERAR_BAD_DATA`, which is damage once
+    /// HatchZip has read the file's headers and data itself
+    /// ([`Rar::file_holds`]). Not in a solid archive, where every file
+    /// after a damaged one is lost too; not in an encrypted file without a
+    /// check value for the password, where a wrong password fails the same
+    /// way; and not in a file any of whose headers lacks a CRC-32, such as
+    /// a RAR 5 file with a BLAKE2 hash or none: UnRAR checks no checksum it
+    /// does not have, so such a file whose data ended early, a volume cut
+    /// short while the run was under way, can come out short with no error
+    /// at all, and nothing tells that from damage. A file that comes out
+    /// short without an error is never damage either ([`Chunks`]).
+    fn damage_proof(&self, unit: &Unit) -> Option<Proof> {
+        let f = self.files.get(unit.key)?;
+        let proven = !f.encrypted || self.proves_password(f);
+        // UnRAR reports data that ends early the same way as any other.
+        (!self.solid && proven && f.crc_each).then_some(Proof { end: false })
+    }
+
+    fn skip_refusal(&self) -> Option<&'static str> {
+        let encrypted = || self.files.iter().filter(|f| f.encrypted && !f.dir);
+        if self.solid {
+            Some(
+                "this RAR archive is solid, so damage in one file leaves every file after it \
+                 undecodable, and there is no file after it to go on to",
+            )
+        } else if self.rar4 && encrypted().next().is_some() {
+            Some(
+                "the archive is encrypted with RAR 4, which records no check value for the \
+                 password, so in an encrypted file a wrong password cannot be told from damage",
+            )
+        } else if encrypted().any(|f| !self.proves_password(f)) {
+            Some(
+                "some encrypted files of this RAR archive carry no check value for the \
+                 password, so in them a wrong password cannot be told from damage",
+            )
+        } else {
+            None
+        }
+    }
+
     fn password_check(&self) -> PasswordCheck {
         let encrypted = || self.files.iter().filter(|f| f.encrypted && !f.dir);
         if !self.rar4 && encrypted().all(|f| f.check.is_some()) {
@@ -1459,6 +1955,114 @@ impl Format for Rar {
         } else {
             Err(WrongPassword.into())
         }
+    }
+}
+
+impl Rar {
+    /// The target of `files[index]`, a symbolic link ([`File::symlink`]),
+    /// or the error its data reads as. A RAR 4 target is read from the
+    /// volume and checked against the file's CRC-32, as UnRAR checks it;
+    /// one that fails is damage, which `--skip-damaged` goes past.
+    fn symlink_target(&self, index: usize) -> Result<Result<Vec<u8>, io::Error>> {
+        let f = &self.files[index];
+        match f.symlink() {
+            Some(Symlink::Named(target)) => Ok(Ok(target)),
+            Some(Symlink::InData) => Ok(read_link4(&mut self.storage.reader(None), f)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, WrongChecksum))),
+            None => bail!("'{}' is not a symbolic link", f.name),
+        }
+    }
+
+    /// The headers prove the password for the encrypted file `f`: RAR 5
+    /// keeps a check value for it, which UnRAR compares before decoding.
+    fn proves_password(&self, f: &File) -> bool {
+        !self.rar4 && f.check.is_some()
+    }
+
+    /// Whether `files[index]`'s failure can only be in its data: every
+    /// volume it spans is still in place with all of its data readable
+    /// ([`volumes_hold`]), and the headers UnRAR reads to find the file
+    /// and its continuations still parse, to the same pieces of the same
+    /// file, with every header of those volumes byte for byte as it was
+    /// when the archive was opened. UnRAR goes on past a continuation
+    /// header it could not find, and the file then fails its checksum as
+    /// damage does.
+    ///
+    /// UnRAR opens the volumes by their names, and the headers are parsed
+    /// again through the handles this run holds, so every name must still
+    /// name the file it named when the archive was opened. A volume renamed
+    /// over during the run is read by UnRAR and not by the handles.
+    fn file_holds(&self, index: usize) -> bool {
+        let f = &self.files[index];
+        let parts = self.storage.parts();
+        let same = (f.first..=f.last).all(|v| {
+            let was = self.ids.get(v).copied().flatten();
+            was.is_some() && parts.get(v).and_then(|p| file_at(&p.path)) == was
+        });
+        same && volumes_hold(f, parts) && self.headers_hold(f)
+    }
+
+    /// Whether every piece of `files[index]` reads the same through the
+    /// system's cache as past it ([`Storage::cache_agrees`]). Its headers
+    /// are read past the cache by [`Self::headers_hold`].
+    fn cache_agrees(&self, index: usize) -> io::Result<bool> {
+        for &(at, len) in &self.files[index].pieces {
+            if !self.storage.cache_agrees(at, len)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn headers_hold(&self, f: &File) -> bool {
+        let Ok(end) = self.storage.current_len() else {
+            return false;
+        };
+        let parts = self.storage.parts();
+        let mut reader = self.storage.reader(None);
+        let mut parsed = Parsed::default();
+        for v in f.first..=f.last {
+            let Some(part) = parts.get(v) else {
+                return false;
+            };
+            let live = end.saturating_sub(part.start).min(part.len);
+            let password = self.password.as_deref();
+            if parse_volume(&mut reader, v, part, live, password, &mut parsed).is_err() {
+                return false;
+            }
+        }
+        // Field for field, every header of the file as it was checked when
+        // the archive was opened: a header that still reads but says
+        // something else, another CRC-32 for one, makes UnRAR fail data
+        // that is fine.
+        let theirs = |hs: &[Header]| -> Vec<u64> {
+            hs.iter()
+                .filter(|h| (f.first..=f.last).contains(&h.volume))
+                .filter(|h| f.pieces.contains(&(h.data, h.packed)) && h.name == f.name)
+                .map(|h| h.start)
+                .collect()
+        };
+        let checked = theirs(&self.headers);
+        // And every other header of those volumes, byte for byte, as far as
+        // the archive still goes: a main or end header that says something
+        // else, its volume flags for one, changes how UnRAR reads the set.
+        // A run cuts the archive only at a file's header, so whatever
+        // header is left before the cut is whole.
+        let span = parts[f.first].start..(parts[f.last].start + parts[f.last].len).min(end);
+        let around = |hs: &[(u64, Vec<u8>)]| -> Vec<(u64, Vec<u8>)> {
+            hs.iter()
+                .filter(|(at, _)| span.contains(at))
+                .cloned()
+                .collect()
+        };
+        checked.len() == f.pieces.len()
+            && around(&self.others) == around(&parsed.others)
+            && checked == theirs(&parsed.headers)
+            && checked.iter().all(|&start| {
+                let ours = self.headers.iter().find(|h| h.start == start);
+                let now = parsed.headers.iter().find(|h| h.start == start);
+                matches!((ours, now), (Some(a), Some(b)) if a == b)
+            })
     }
 }
 
@@ -1491,10 +2095,50 @@ impl Worker for RarWorker<'_> {
 impl RarWorker<'_> {
     fn extract_one(&mut self, index: usize, item: &Item, sink: &mut dyn Sink) -> Result<()> {
         let fmt = self.fmt;
+        flip_after_open(&fmt.storage);
         if item.kind == Kind::Dir {
             // Nothing to decode; the walk steps over its header later.
             return sink.item(item, &mut io::empty());
         }
+        if item.kind == Kind::Symlink {
+            // UnRAR never hands out a link's target, not even when it tests
+            // the file, so it is read here. The walk steps over its header
+            // later, as over a folder's.
+            let target = fmt
+                .symlink_target(index)
+                .with_context(|| format!("reading the target of '{}'", item.path.display()))?;
+            return match target {
+                Ok(target) => sink.item(item, &mut target.as_slice()),
+                Err(damaged) => sink.item(item, &mut Failing(Some(damaged))),
+            };
+        }
+        // The second decoding of a file that failed is meant to read past
+        // the system's cache (`Reads::from_disk`), but UnRAR opens the
+        // volumes itself and reads through it. So the file's data is read
+        // here through the cache and past it first: where the two agree,
+        // UnRAR reads what the disk holds. Where they don't, or a read
+        // can't go past the cache, the decoding proves nothing.
+        let reads = fmt.storage.reads();
+        if reads.to_disk() {
+            let agrees = fmt.cache_agrees(index).with_context(|| {
+                format!(
+                    "reading '{}' from its volumes before decoding it a second time, so \
+                     nothing was saved as damaged. Check that every volume is there and can be \
+                     read, then run the command again",
+                    item.path.display()
+                )
+            })?;
+            if !agrees {
+                reads.count_cache_answered();
+            }
+        }
+        if super::storage::misread_cached_at().is_some() {
+            // Closed before the test knob writes the byte, and opened again
+            // after: UnRAR may hold a volume open in a way that keeps others
+            // from writing to it.
+            self.session = None;
+        }
+        let misread = misread_by_unrar(&fmt.storage, &fmt.files[index]);
         if self.session.as_ref().is_none_or(|s| s.next > index) {
             // Dropped first: only one handle may be open at a time.
             self.session = None;
@@ -1515,18 +2159,21 @@ impl RarWorker<'_> {
                 native::RAR_OM_EXTRACT,
                 fmt.password.as_deref(),
                 next,
+                fmt.volumes.as_ref(),
             )?);
         }
         let session = self.session.as_mut().expect("opened above");
         let (tx, rx) = sync_channel::<Msg>(4);
-        thread::scope(|s| {
-            let decoder = s.spawn(move || session.decode(index, &fmt.files, fmt.rar4, tx));
+        let decoded = thread::scope(|s| {
+            let decoder = s.spawn(move || session.decode(index, fmt, tx));
             let mut data = Chunks {
                 rx,
                 buf: Vec::new(),
                 at: 0,
                 done: false,
                 failed: false,
+                size: fmt.files[index].size,
+                got: 0,
             };
             // The sink may stop short of the end of the data; the rest is
             // read so the decoder finishes and checks its checksum.
@@ -1543,18 +2190,187 @@ impl RarWorker<'_> {
             match (sunk, decoded) {
                 (Ok(()), r) => r,
                 // The sink failed on what the decoder reported; the
-                // decoder's error says more, such as a wrong password.
-                (Err(_), Err(e)) if decoder_failed => Err(e),
+                // decoder's error says more, such as a wrong password. Not
+                // where the sink took it for damage, which it either went
+                // past or reports as such.
+                (Err(e), Err(d))
+                    if decoder_failed && !engine::is_skipped(&e) && !engine::is_damage(&e) =>
+                {
+                    Err(d)
+                }
                 (Err(e), _) => Err(e),
             }
-        })
+        });
+        if misread.is_some() {
+            self.session = None;
+        }
+        drop(misread);
+        decoded
+    }
+}
+
+/// Data that fails with the error it holds, as a link's target that fails
+/// its checksum reads.
+struct Failing(Option<io::Error>);
+
+impl Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(self
+            .0
+            .take()
+            .unwrap_or_else(|| io::Error::other("the link's target was already reported")))
+    }
+}
+
+/// Lets the test suite have UnRAR read the wrong byte that
+/// `HATCHZIP_MISREAD_CACHED` has the system's cache hold for every read
+/// that does not go past it (see `storage::misread_cached`). UnRAR never
+/// reads past the cache, so the byte is changed in its volume while UnRAR
+/// decodes the file it is in, and changed back after. Only in a debug
+/// build, never in an extraction that keeps the archive, and only to a
+/// volume in the system's temporary folder, as [`flip_after_open`].
+fn misread_by_unrar(storage: &Storage, f: &File) -> Option<Misread> {
+    let at = super::storage::misread_cached_at()?;
+    if storage.protected() || !f.pieces.iter().any(|&(d, n)| (d..d + n).contains(&at)) {
+        return None;
+    }
+    let part = storage
+        .parts()
+        .iter()
+        .find(|p| (p.start..p.start + p.len).contains(&at))?;
+    let temp = std::env::temp_dir().canonicalize().ok()?;
+    if !part.path.canonicalize().ok()?.starts_with(temp) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&part.path)
+        .ok()?;
+    let mut byte = [0];
+    let at = at - part.start;
+    platform::read_exact_at(&file, &mut byte, at).ok()?;
+    platform::write_all_at(&file, &[byte[0] ^ 0x55], at).ok()?;
+    Some(Misread {
+        path: part.path.clone(),
+        at,
+        byte: byte[0],
+    })
+}
+
+struct Misread {
+    path: PathBuf,
+    at: u64,
+    byte: u8,
+}
+
+impl Drop for Misread {
+    fn drop(&mut self) {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .and_then(|f| platform::write_all_at(&f, &[self.byte], self.at));
+    }
+}
+
+/// Lets the test suite change one byte of a volume once the archive was
+/// opened and checked, as a failing disk, or another program, might:
+/// `HATCHZIP_RAR_FLIP=<volume file name>:<offset>[:<header>]`, once per
+/// process. With `<header>`, the offset of a RAR 5 header, that header's
+/// CRC-32 is written anew, so the header still reads and only says
+/// something else. Only in a debug build, never in an extraction that keeps
+/// the archive, and only to a volume in the system's temporary folder,
+/// where the tests make theirs, so it cannot reach an archive someone
+/// keeps anywhere else.
+fn flip_after_open(storage: &Storage) {
+    if !cfg!(debug_assertions) || storage.protected() {
+        return;
+    }
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(knob) = std::env::var("HATCHZIP_RAR_FLIP").ok() else {
+        return;
+    };
+    let mut fields = knob.split(':');
+    let (Some(name), Some(Ok(at))) = (fields.next(), fields.next().map(str::parse::<usize>)) else {
+        return;
+    };
+    let header = fields.next().and_then(|h| h.parse::<usize>().ok());
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(part) = storage
+        .parts()
+        .iter()
+        .find(|p| p.path.file_name().is_some_and(|n| n == name))
+    else {
+        return;
+    };
+    let temp = std::env::temp_dir().canonicalize();
+    let at_path = part.path.canonicalize();
+    if !matches!((&temp, &at_path), (Ok(t), Ok(p)) if p.starts_with(t)) {
+        return;
+    }
+    let Ok(mut bytes) = std::fs::read(&part.path) else {
+        return;
+    };
+    let Some(byte) = bytes.get_mut(at) else {
+        return;
+    };
+    *byte ^= 0x55;
+    if let Some(h) = header {
+        let Some(mut p) = h.checked_add(4) else {
+            return;
+        };
+        let Ok(size) = vint(&bytes, &mut p) else {
+            return;
+        };
+        let end = usize::try_from(size).ok().and_then(|s| p.checked_add(s));
+        let Some(sized) = end.and_then(|end| bytes.get(h + 4..end)) else {
+            return;
+        };
+        let crc = crc32fast::hash(sized).to_le_bytes();
+        bytes[h..h + 4].copy_from_slice(&crc);
+    }
+    // In place where the system lets another handle write while the run
+    // holds the volume open; where it does not, as Windows does for the
+    // first volume, a changed copy is renamed over it, and so it is with
+    // `HATCHZIP_RAR_FLIP_RENAME` set. The tests check that the volume
+    // changed; this says why it did not.
+    let rename = std::env::var_os("HATCHZIP_RAR_FLIP_RENAME").is_some();
+    let in_place = match rename {
+        true => Err(io::Error::other("renamed over")),
+        false => std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part.path)
+            .and_then(|mut f| io::Write::write_all(&mut f, &bytes)),
+    };
+    let written = in_place.or_else(|_| {
+        let mut copy = part.path.clone().into_os_string();
+        copy.push(".flip");
+        let copy = PathBuf::from(copy);
+        std::fs::write(&copy, &bytes).and_then(|()| std::fs::rename(&copy, &part.path))
+    });
+    if let Err(e) = written {
+        eprintln!(
+            "HATCHZIP_RAR_FLIP could not change {}: {e}",
+            part.path.display()
+        );
     }
 }
 
 /// What the decoder thread says about one file: its data, then the end.
 enum Msg {
     Data(Vec<u8>),
-    End(std::result::Result<(), String>),
+    End(std::result::Result<(), Ended>),
+}
+
+/// How UnRAR failed a file.
+struct Ended {
+    said: String,
+    /// It said the data is damaged (`ERAR_BAD_DATA`), which nothing else
+    /// it reports means: a volume it could not open or read has codes of
+    /// its own.
+    damaged: bool,
 }
 
 /// The data of one file as the decoder thread sends it.
@@ -1565,6 +2381,12 @@ struct Chunks {
     done: bool,
     /// The decoder reported an error.
     failed: bool,
+    /// The size the headers record, and how much came so far. UnRAR checks
+    /// no checksum a file does not have, so a file whose data ended early
+    /// can end without an error. That is a failed read, never damage: no
+    /// checksum says the data is wrong.
+    size: u64,
+    got: u64,
 }
 
 impl Read for Chunks {
@@ -1575,8 +2397,31 @@ impl Read for Chunks {
             }
             match self.rx.recv() {
                 Ok(Msg::Data(d)) => {
+                    self.got += d.len() as u64;
+                    if self.got > self.size {
+                        self.done = true;
+                        self.failed = true;
+                        return Err(io::Error::other(format!(
+                            "UnRAR handed out more of the file than the {} bytes its header \
+                             records, so the archive did not read as it did when it was \
+                             checked. Nothing was saved as damaged. Check that every volume \
+                             is there and can be read, then run the command again",
+                            self.size
+                        )));
+                    }
                     self.buf = d;
                     self.at = 0;
+                }
+                Ok(Msg::End(Ok(()))) if self.got != self.size => {
+                    self.done = true;
+                    self.failed = true;
+                    return Err(io::Error::other(format!(
+                        "UnRAR ended the file after {} of the {} bytes its header records, \
+                         without an error, so part of it could not be read. Nothing was saved \
+                         as damaged. Check that every volume is there and can be read, then \
+                         run the command again",
+                        self.got, self.size
+                    )));
                 }
                 Ok(Msg::End(Ok(()))) => {
                     self.done = true;
@@ -1585,7 +2430,10 @@ impl Read for Chunks {
                 Ok(Msg::End(Err(e))) => {
                     self.done = true;
                     self.failed = true;
-                    return Err(io::Error::other(e));
+                    return Err(match e.damaged {
+                        true => io::Error::new(io::ErrorKind::InvalidData, UnitDamaged(e.said)),
+                        false => io::Error::other(e.said),
+                    });
                 }
                 Err(_) => {
                     self.done = true;
@@ -1634,6 +2482,66 @@ struct Shared {
     /// Where file data goes while a file is decoded.
     data: Mutex<Option<SyncSender<Msg>>>,
     password: Option<Vec<native::WCHAR>>,
+    volumes: Option<Arc<SelectedVolumes>>,
+}
+
+struct SelectedVolume {
+    path: PathBuf,
+    wide: Vec<native::WCHAR>,
+}
+
+struct SelectedVolumes(HashMap<OsString, SelectedVolume>);
+
+impl SelectedVolumes {
+    fn new(parts: &[Part]) -> Result<Self> {
+        let mut volumes = HashMap::with_capacity(parts.len());
+        for part in parts {
+            let text = part.path.to_str().with_context(|| {
+                format!("UnRAR could not represent the path {}", part.path.display())
+            })?;
+            let wide = wide(text);
+            if wide.len() >= NAME_ROOM {
+                bail!("{} is too long for UnRAR", part.path.display());
+            }
+            let name = part
+                .path
+                .file_name()
+                .context("RAR volume has no file name")?;
+            volumes.insert(
+                name.to_os_string(),
+                SelectedVolume {
+                    path: part.path.clone(),
+                    wide,
+                },
+            );
+        }
+        Ok(Self(volumes))
+    }
+
+    /// UnRAR reports the full path after opening a volume. In a different
+    /// folder it can find a same-named file before asking for a path.
+    fn change(&self, name: &Path, action: native::LPARAM, dst: *mut native::WCHAR) -> c_int {
+        let Some(volume) = name.file_name().and_then(|f| self.0.get(f)) else {
+            return -1;
+        };
+        if action == native::RAR_VOL_NOTIFY {
+            return if crate::fsutil::same_path(name, &volume.path) {
+                1
+            } else {
+                -1
+            };
+        }
+        if action != native::RAR_VOL_ASK {
+            return -1;
+        }
+        // SAFETY: UnRAR provides a writable NAME_ROOM-wide buffer for ASK.
+        // Every selected path is shorter than that and independent of dst.
+        unsafe {
+            std::ptr::copy_nonoverlapping(volume.wide.as_ptr(), dst, volume.wide.len());
+            *dst.add(volume.wide.len()) = 0;
+        }
+        1
+    }
 }
 
 /// One open UnRAR handle, walking the set forward.
@@ -1643,6 +2551,8 @@ struct Session {
     header: Box<native::HeaderDataEx>,
     /// UnRAR's `FileNameW` holds 1023 characters; this takes any name.
     name: Vec<native::WCHAR>,
+    /// Where UnRAR writes a link's target, which it otherwise leaves out.
+    redir: Vec<native::WCHAR>,
     /// The index in `Rar::files` of the file the next header read belongs
     /// to.
     next: usize,
@@ -1660,12 +2570,19 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn open(path: &Path, mode: c_uint, password: Option<&str>, next: usize) -> Result<Self> {
+    fn open(
+        path: &Path,
+        mode: c_uint,
+        password: Option<&str>,
+        next: usize,
+        volumes: Option<&Arc<SelectedVolumes>>,
+    ) -> Result<Self> {
         let turn = Turn::take();
         let name = platform::RarName::new(path).context("the volume's name")?;
         let shared = Box::new(Shared {
             data: Mutex::new(None),
             password: password.map(wide),
+            volumes: volumes.cloned(),
         });
         let mut open = name.open_data(mode);
         open.callback = Some(callback);
@@ -1684,6 +2601,7 @@ impl Session {
             shared,
             header: Box::default(),
             name: vec![0; NAME_ROOM],
+            redir: vec![0; NAME_ROOM],
             next,
             _turn: turn,
         })
@@ -1693,8 +2611,9 @@ impl Session {
         let h = &mut *self.header;
         h.comment_buffer = std::ptr::null_mut();
         h.comment_buffer_size = 0;
-        h.redir_name = std::ptr::null_mut();
-        h.redir_name_size = 0;
+        self.redir[0] = 0;
+        h.redir_name = self.redir.as_mut_ptr();
+        h.redir_name_size = self.redir.len() as c_uint;
         h.file_name_ex = self.name.as_mut_ptr();
         h.file_name_ex_size = self.name.len() as c_uint;
         // UnRAR writes the header, so the pointer comes from a unique borrow
@@ -1760,13 +2679,8 @@ impl Session {
     }
 
     /// Decodes `files[index]` and sends its data, then the outcome.
-    fn decode(
-        &mut self,
-        index: usize,
-        files: &[File],
-        rar4: bool,
-        tx: SyncSender<Msg>,
-    ) -> Result<()> {
+    fn decode(&mut self, index: usize, fmt: &Rar, tx: SyncSender<Msg>) -> Result<()> {
+        let (files, rar4) = (&fmt.files, fmt.rar4);
         let result = self.seek(index, files).and_then(|()| {
             *self.shared.data.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
             let status = self.process(native::RAR_TEST);
@@ -1779,10 +2693,33 @@ impl Session {
                 native::ERAR_BAD_DATA if rar4 && files[index].encrypted => {
                     Err(WrongPassword.into())
                 }
-                s => Err(failure(s, files[index].encrypted)),
+                native::ERAR_BAD_DATA
+                    if !(files[index].encrypted && files[index].check.is_none()) =>
+                {
+                    match fmt.file_holds(index) {
+                        true => Err(BadData.into()),
+                        false => Err(anyhow!(
+                            "{} (UnRAR error {}), and part of the file could not be read from \
+                             its volumes: one is no longer where it was, is shorter, failed a \
+                             read, or holds other headers than it did when the archive was \
+                             opened. So this says nothing about the file, and nothing was saved \
+                             as damaged. Check that every volume is there and can be read, then \
+                             run the command again",
+                            describe(native::ERAR_BAD_DATA),
+                            native::ERAR_BAD_DATA
+                        )),
+                    }
+                }
+                s => Err(failure(
+                    s,
+                    files[index].encrypted && files[index].check.is_none(),
+                )),
             }
         });
-        let said = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
+        let said = result.as_ref().map(|_| ()).map_err(|e| Ended {
+            said: format!("{e:#}"),
+            damaged: e.chain().any(|c| c.is::<BadData>()),
+        });
         // If the reader is gone it stopped on its own error, which it reports.
         let _ = tx.send(Msg::End(said));
         result.with_context(|| format!("decoding '{}'", files[index].name))
@@ -1818,7 +2755,25 @@ extern "C" fn callback(
                 Err(_) => -1,
             }
         }
-        // A volume that is there is reported; one that isn't is a failure.
+        native::UCM_CHANGEVOLUMEW if shared.volumes.is_some() && p1 != 0 => {
+            let dst = p1 as *mut native::WCHAR;
+            let mut len = 0;
+            // SAFETY: Both ASK and NOTIFY provide a terminated wide string.
+            // NOTIFY need not allocate NAME_ROOM, so stop at the terminator.
+            while len < NAME_ROOM && unsafe { *dst.add(len) } != 0 {
+                len += 1;
+            }
+            if len == NAME_ROOM {
+                return -1;
+            }
+            let name = unsafe { std::slice::from_raw_parts(dst, len) };
+            let text = platform::decode_rar_path(name);
+            match (text, shared.volumes.as_ref()) {
+                (Some(text), Some(volumes)) => volumes.change(Path::new(&text), p2, dst),
+                _ => -1,
+            }
+        }
+        // Ordinary sibling discovery has no alternate location to offer.
         native::UCM_CHANGEVOLUME | native::UCM_CHANGEVOLUMEW => {
             if p2 == native::RAR_VOL_NOTIFY {
                 1
@@ -1888,6 +2843,7 @@ fn describe(code: c_int) -> &'static str {
     }
 }
 
+/// `encrypted` is a file whose password nothing but its data can prove.
 fn failure(code: c_int, encrypted: bool) -> anyhow::Error {
     match code {
         native::ERAR_MISSING_PASSWORD => PasswordNeeded.into(),
@@ -1899,14 +2855,80 @@ fn failure(code: c_int, encrypted: bool) -> anyhow::Error {
     }
 }
 
+/// Whether every volume `f` spans is still a file at its place, and every
+/// byte of `f`'s pieces in it reads. UnRAR built as a library is silent: a
+/// read the system fails is ignored, the data ends there, and the file
+/// then fails its checksum as `ERAR_BAD_DATA`, just as damage does. So does
+/// a volume that is gone or replaced, by a folder for one, once UnRAR has
+/// opened the next volume itself. Neither says anything about the file, so
+/// its pieces are read here once more, outside UnRAR, before its failure
+/// is taken for damage.
+fn volumes_hold(f: &File, parts: &[Part]) -> bool {
+    let Some(parts) = parts.get(f.first..=f.last) else {
+        return false;
+    };
+    let mut buf = vec![0; 1 << 20];
+    parts.iter().all(|p| {
+        let Ok(mut file) = std::fs::File::open(&p.path) else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let end = p.start + p.len;
+        f.pieces
+            .iter()
+            .filter(|(at, _)| (p.start..end).contains(at))
+            .all(|&(at, len)| {
+                if file.seek(SeekFrom::Start(at - p.start)).is_err() {
+                    return false;
+                }
+                let mut left = len;
+                while left > 0 {
+                    let n = left.min(buf.len() as u64) as usize;
+                    if file.read_exact(&mut buf[..n]).is_err() {
+                        return false;
+                    }
+                    left -= n as u64;
+                }
+                true
+            })
+    })
+}
+
+/// UnRAR said a file's data is damaged or fails its checksum while it
+/// decoded it, with a password its headers proved if it is encrypted, and
+/// every volume the file spans still in place ([`volumes_hold`]). Never
+/// for a header it could not read on the way to the file.
+#[derive(Debug)]
+struct BadData;
+
+impl std::fmt::Display for BadData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (UnRAR error {})",
+            describe(native::ERAR_BAD_DATA),
+            native::ERAR_BAD_DATA
+        )
+    }
+}
+
+impl std::error::Error for BadData {}
+
 /// Lists the set with UnRAR, continuations skipped, and checks that it reads
 /// every file the way HatchZip does. Extraction finds each file by the name
 /// UnRAR reports, and frees the archive by HatchZip's reading of the
 /// headers. A file UnRAR reads differently, such as a legacy name in a code
 /// page, would only be noticed halfway through, after volumes are gone.
-fn check_with_unrar(first: &Path, files: &[File], password: Option<&str>) -> Result<()> {
+fn check_with_unrar(
+    first: &Path,
+    files: &[File],
+    password: Option<&str>,
+    volumes: Option<&Arc<SelectedVolumes>>,
+) -> Result<()> {
     // Only encrypted file names need the password here.
-    let mut session = Session::open(first, native::RAR_OM_LIST, password, 0)?;
+    let mut session = Session::open(first, native::RAR_OM_LIST, password, 0, volumes)?;
     for (i, f) in files.iter().enumerate() {
         if i > 0 {
             session.skip().context("UnRAR could not list the set")?;
@@ -1924,7 +2946,7 @@ fn check_with_unrar(first: &Path, files: &[File], password: Option<&str>) -> Res
                 theirs.map_or("missing".to_string(), |n| format!("'{n}'"))
             );
         }
-        if !f.same_header(&session.header) {
+        if !f.same_header(&session.header) || !f.same_redirect(&session) {
             bail!(
                 "UnRAR reads the header of '{}' differently, so it cannot be extracted reliably. \
                  The archive was not modified",
@@ -1938,6 +2960,266 @@ fn check_with_unrar(first: &Path, files: &[File], password: Option<&str>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::{Fault, read_fault};
+
+    /// Only a fresh run says nothing was modified; a resumed one says what
+    /// lets it go on.
+    #[test]
+    fn a_resumed_run_does_not_claim_a_cut_or_mixed_volume_untouched() {
+        let path = Path::new("set.part3.rar");
+        let why = Mismatch(2, "this is volume 2 of its set, found in position 3".into());
+        for resuming in [false, true] {
+            let cut = cut_short(path, resuming);
+            let other = another_set(path, &why, resuming);
+            assert!(cut.starts_with("set.part3.rar is cut short"), "{cut}");
+            assert!(
+                other.starts_with("set.part3.rar belongs to another set (this is volume 2"),
+                "{other}"
+            );
+            for e in [&cut, &other] {
+                assert_eq!(e.contains("Nothing was modified"), !resuming, "{e}");
+                assert_eq!(e.contains("run the same command again"), resuming, "{e}");
+            }
+        }
+    }
+
+    /// What a sink reads from the decoder thread once the decoder ended a
+    /// file with `e`.
+    fn read_after(e: anyhow::Error) -> io::Error {
+        let (tx, rx) = sync_channel(2);
+        let ended = Ended {
+            said: format!("{e:#}"),
+            damaged: e.chain().any(|c| c.is::<BadData>()),
+        };
+        tx.send(Msg::Data(vec![7; 3])).unwrap();
+        tx.send(Msg::End(Err(ended))).unwrap();
+        let mut data = Chunks {
+            rx,
+            buf: Vec::new(),
+            at: 0,
+            done: false,
+            failed: false,
+            size: 3,
+            got: 0,
+        };
+        let mut got = [0; 8];
+        assert_eq!(
+            data.read(&mut got).unwrap(),
+            3,
+            "the data before the failure"
+        );
+        data.read(&mut got).unwrap_err()
+    }
+
+    /// Only data UnRAR calls damaged while it decodes a file is damage. A
+    /// volume it could not open or read, memory it could not get, a header
+    /// it could not read on the way to the file (the same code, from
+    /// `RARReadHeaderEx`) or anything else stops the run as the error it
+    /// is, with nothing saved as damaged and nothing cut.
+    #[test]
+    fn only_unrars_bad_data_code_is_damage() {
+        let proof = Proof { end: true };
+        let e = read_after(BadData.into());
+        assert_eq!(read_fault(&e, proof), Some(Fault::UnitChecksum), "{e}");
+        for code in [
+            native::ERAR_BAD_DATA,
+            native::ERAR_EREAD,
+            native::ERAR_EOPEN,
+            native::ERAR_BAD_ARCHIVE,
+            native::ERAR_NO_MEMORY,
+            native::ERAR_UNKNOWN_FORMAT,
+            native::ERAR_ECREATE,
+            native::ERAR_ECLOSE,
+            native::ERAR_EWRITE,
+            native::ERAR_SMALL_BUF,
+            native::ERAR_EREFERENCE,
+            native::ERAR_LARGE_DICT,
+            native::ERAR_UNKNOWN,
+        ] {
+            for encrypted in [false, true] {
+                let e = read_after(failure(code, encrypted));
+                assert_eq!(read_fault(&e, proof), None, "UnRAR error {code}: {e}");
+            }
+        }
+    }
+
+    fn piece(volume: usize, data: u64, before: bool, after: bool, crc: Option<u32>) -> Header {
+        Header {
+            volume,
+            start: data - 10,
+            data,
+            packed: 5,
+            name: "a".into(),
+            rar5: true,
+            dir: false,
+            size: 10,
+            before,
+            after,
+            encrypted: false,
+            check: None,
+            link: false,
+            redirect: None,
+            solid: false,
+            stored: true,
+            crc,
+            dict: 0,
+            known: true,
+            mode: None,
+            mtime: None,
+            raw: Vec::new(),
+        }
+    }
+
+    /// A file is only as checked as its least checked header: one piece
+    /// without a CRC-32 and UnRAR checks nothing there.
+    #[test]
+    fn every_piece_must_record_a_crc() {
+        let both = [
+            piece(0, 20, false, true, Some(1)),
+            piece(1, 120, true, false, Some(1)),
+        ];
+        assert!(files(&both, false).unwrap()[0].crc_each);
+        for missing in [0, 1] {
+            let mut headers = [
+                piece(0, 20, false, true, Some(1)),
+                piece(1, 120, true, false, Some(1)),
+            ];
+            headers[missing].crc = None;
+            assert!(
+                !files(&headers, false).unwrap()[0].crc_each,
+                "piece {missing}"
+            );
+        }
+    }
+
+    fn spanning(first: usize, last: usize, pieces: Vec<(u64, u64)>) -> File {
+        File {
+            first,
+            last,
+            start: pieces[0].0,
+            pieces,
+            name: "a".into(),
+            rar5: true,
+            dir: false,
+            size: 0,
+            encrypted: false,
+            check: None,
+            link: false,
+            redirect: None,
+            solid: false,
+            stored: true,
+            crc: None,
+            crc_each: false,
+            dict: 0,
+            known: true,
+            mode: None,
+            mtime: None,
+        }
+    }
+
+    /// Each refusal names a tool that extracts the archive, and only a
+    /// fresh run says the archive was not modified.
+    #[test]
+    fn unsupported_files_name_a_tool_and_whether_anything_was_touched() {
+        let hard_link = File {
+            link: true,
+            ..spanning(0, 0, vec![(0, 1)])
+        };
+        let new_version = File {
+            known: false,
+            ..spanning(0, 0, vec![(0, 1)])
+        };
+        let huge = File {
+            dict: 8 << 30,
+            ..spanning(0, 0, vec![(0, 1)])
+        };
+        for (f, tool) in [
+            (hard_link, "WinRAR or unrar can extract"),
+            (new_version, "the latest WinRAR or unrar can extract"),
+            (
+                huge,
+                "WinRAR 7 or unrar 7, on a computer with that much memory, can extract",
+            ),
+        ] {
+            let files = [f];
+            let fresh = format!("{:#}", refuse_unsupported(&files, false).unwrap_err());
+            assert!(fresh.contains("The archive was not modified"), "{fresh}");
+            assert!(fresh.contains(&format!("{tool} it")), "{fresh}");
+
+            let resumed = format!("{:#}", refuse_unsupported(&files, true).unwrap_err());
+            assert!(!resumed.contains("not modified"), "{resumed}");
+            assert!(
+                resumed.contains("Run `hatchzip restore` on it"),
+                "{resumed}"
+            );
+            assert!(
+                resumed.contains(&format!("{tool} what is left")),
+                "{resumed}"
+            );
+        }
+        let e = unknown_encryption().to_string();
+        assert!(
+            e.contains("the latest WinRAR or unrar can extract it"),
+            "{e}"
+        );
+    }
+
+    /// RAR 5 redirection records: Unix and Windows links are symbolic
+    /// links, a Windows target with `/`; a Windows link to an absolute path
+    /// and everything else stays refused.
+    #[test]
+    fn rar5_redirections_become_symlinks_only_for_types_1_and_2() {
+        let record = |kind: u8, name: &str| {
+            let mut r = vec![kind, 0, name.len() as u8];
+            r.extend_from_slice(name.as_bytes());
+            redirect5(&r).unwrap()
+        };
+        let link = |kind: u8, name: &str| {
+            let mut f = spanning(0, 0, vec![(0, 0)]);
+            f.link = true;
+            f.redirect = record(kind, name);
+            f.symlink()
+        };
+        let named = |t: &str| Some(Symlink::Named(t.into()));
+        assert_eq!(link(1, "../a.txt"), named("../a.txt"));
+        assert_eq!(link(1, "a\\b"), named("a\\b"));
+        assert_eq!(link(2, "sub\\b.txt"), named("sub/b.txt"));
+        assert_eq!(link(2, "\\??\\C:\\x"), None);
+        assert_eq!(link(2, "/??/C:/x"), None);
+        for kind in [3, 4, 5, 9] {
+            assert_eq!(link(kind, "a.txt"), None, "type {kind}");
+        }
+        assert_eq!(record(1, ""), None);
+        assert!(redirect5(&[1, 0, 5, b'a']).is_err());
+        let mut no_record = spanning(0, 0, vec![(0, 0)]);
+        no_record.link = true;
+        assert_eq!(no_record.symlink(), None);
+    }
+
+    /// A volume of a file that is gone, a folder or shorter than the
+    /// file's piece in it makes a checksum failure say nothing about the
+    /// file.
+    #[test]
+    fn a_missing_or_replaced_volume_is_never_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = |i: usize, start: u64, len: u64| {
+            let path = dir.path().join(format!("set.part{}.rar", i + 1));
+            std::fs::write(&path, vec![0; len as usize]).unwrap();
+            Part { path, start, len }
+        };
+        let parts = vec![part(0, 0, 100), part(1, 100, 100), part(2, 200, 100)];
+        let f = spanning(0, 1, vec![(60, 40), (120, 50)]);
+        assert!(volumes_hold(&f, &parts));
+        // A volume the file does not span may be gone already.
+        std::fs::remove_file(&parts[2].path).unwrap();
+        assert!(volumes_hold(&f, &parts));
+        std::fs::write(&parts[1].path, vec![0; 60]).unwrap();
+        assert!(!volumes_hold(&f, &parts), "shorter than its piece");
+        std::fs::remove_file(&parts[1].path).unwrap();
+        assert!(!volumes_hold(&f, &parts), "gone");
+        std::fs::create_dir(&parts[1].path).unwrap();
+        assert!(!volumes_hold(&f, &parts), "a folder in its place");
+    }
 
     /// A check value made by RAR 6.24 for the password "secret", copied from
     /// the encryption record of `crates/cli/tests/fixtures/rar/rar5-pw`.

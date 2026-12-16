@@ -14,6 +14,12 @@ categories = ["compression", "filesystem"]
 anyhow.workspace = true
 bzip2 = "0.6.1"
 crc32fast = "1.5.3"
+# Reading ZIP entry names that are not UTF-8 in the code page of the system
+# that made the archive: CP932, GBK, Big5, EUC-KR, CP866 and CP1251.
+encoding_rs = "0.8.42"
+# The deflate encoder pack writes ZIP entries with, on the zlib-rs backend
+# the tree already builds for the zip crate.
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 fs4 = "1.1.0"
 # Pure Rust zlib with the C API, for inflatePrime, inflateSetDictionary and
 # Z_BLOCK, which resuming a deflate stream mid-way needs and the safe
@@ -23,8 +29,10 @@ libz-rs-sys = "0.6.8"
 # BCJ and delta filters the chain declares, already in the tree through
 # sevenz-rust2. The container itself is parsed in archive/xz.rs, since the
 # crate's container types are private. Core only decodes: the encoder and
-# lzip halves stay out of this build.
-lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "optimization"] }
+# lzip halves stay out of this build. Its own front-to-back `XzReader`
+# ("xz") reads a .tar.xz from a pipe, where nothing can be parsed from the
+# end; its sha2 is the one already in the tree.
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "optimization", "xz"] }
 # A zstd stream is a sequence of independent frames, so a frame start is a
 # resume point that needs no window. The frame structure is parsed in
 # archive/tarzst.rs; this crate decodes one bounded frame at a time. Already
@@ -51,7 +59,12 @@ unrar-ng-sys = { version = "=0.7.7", optional = true }
 aes = { version = "0.9.3", optional = true }
 cbc = { version = "0.2.1", optional = true }
 pbkdf2 = { version = "0.13.0", optional = true }
-sha2 = { version = "0.11.1", optional = true }
+# The IV or salt in front of the encrypted end header restore writes for a
+# RAR with encrypted file names. Already in the tree through sevenz-rust2.
+getrandom = { version = "0.4.3", optional = true }
+# Checking the archive against a SHA-256 before it is touched, and the RAR
+# check value; not optional, as the first needs no RAR build.
+sha2 = "0.11.1"
 zip.workspace = true
 
 [dev-dependencies]
@@ -82,10 +95,10 @@ sevenz-zstd = ["sevenz-rust2/zstd"]
 # RAR archives, decoded by UnRAR. Off by default: without it the build is
 # open source throughout and needs no C++ compiler, and a RAR archive is
 # refused before anything is touched. The release builds turn it on.
-rar = ["dep:unrar-ng-sys", "dep:aes", "dep:cbc", "dep:pbkdf2", "dep:sha2"]
+rar = ["dep:unrar-ng-sys", "dep:aes", "dep:cbc", "dep:pbkdf2", "dep:getrandom"]
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Time"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Time"] }

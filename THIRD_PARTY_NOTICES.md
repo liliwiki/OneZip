@@ -7,11 +7,11 @@ The root MIT License applies only to original OneZip source and documentation cr
 ### HatchZip engine (hatchzip-core)
 
 - Project: HatchZip — https://github.com/xevrion/hatchzip
-- Version: 0.1.13 (Git tag v0.1.13), modified
+- Version: 0.2.0 (Git tag v0.2.0), modified
 - Location: `third_party/hatchzip-core/`
 - Copyright: (c) 2026 Yash Bavadiya
 - License: MIT OR Apache-2.0 — `third_party/hatchzip-core/LICENSE-MIT`, `third_party/hatchzip-core/LICENSE-APACHE`
-- Changes: on Windows, files are flushed to disk in parallel when a batch commits instead of one at a time, and the function giving a ZIP password's candidate encodings is public. See `third_party/hatchzip-core/ONEZIP-CHANGES.md`.
+- Changes: the function giving a ZIP password's candidate encodings is public. See `third_party/hatchzip-core/ONEZIP-CHANGES.md`.
 
 OneZip enables HatchZip's `rar` feature, which compiles the UnRAR source code by Alexander Roshal into OneZip.exe and onezipc.exe. UnRAR has its own license: `third_party/hatchzip-core/LICENSE-UNRAR`, shipped as `UnRAR-License.txt`. In short, the UnRAR code may be used freely to extract RAR archives, but it may not be used to re-create the RAR compression algorithm.
 
@@ -68,12 +68,13 @@ Release builds also include these crates, each under its own license:
 
 | Crate | Version | License |
 |---|---|---|
-| sevenz-rust2 | 0.24.2 | Apache-2.0 |
-| lzma-rust2 | 0.24.0, 0.25.0 | Apache-2.0 |
+| sevenz-rust2 | 0.24.2, 0.27.0 | Apache-2.0 |
+| lzma-rust2 | 0.23.0, 0.25.0, 0.26.1 | Apache-2.0 |
 | zip | 9.8.2 | MIT |
 | zstd, zstd-sys (bundles the zstd C library) | 0.13.6, 0.14.5, 2.2.0 | BSD-3-Clause (zstd-sys: BSD-3-Clause AND BSD-2-Clause) |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 |
 | tar | 0.4.46 | MIT OR Apache-2.0 |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | windows, windows-core | 0.62.2 | MIT OR Apache-2.0 |
 | rfd | 0.15.4 | MIT |
 | interprocess | 2.4.9 | 0BSD OR Apache-2.0 |

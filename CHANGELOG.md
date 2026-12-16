@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - The browse window's list looks like File Explorer's details view: the same columns and widths (Name, Date modified, Type, Size), a plain header with separators and a sort arrow, 24px rows with a 4px gap, the system's file icons and type names, dates in the system's short date and time format, sizes in KB like Explorer, Explorer's hover and selection colors in light and dark mode, "This folder is empty." in an empty folder, and a status bar like "61 items | 2 items selected 69 bytes".
+- Updated the HatchZip engine from 0.1.13 to 0.2.0. It fixes cases that could give wrong files or lose data: a tar holding a sparse file stored with PAX headers was extracted as its condensed data (now refused), and when extracting while deleting, a file named like the next part of a `.7z.001` or `.zip.001` set but past the archive's end was taken as a part and deleted (now refused, nothing modified), a zip whose index does not account for its bytes could be removed with nothing extracted (now refused in place), and a run whose archive was moved away before it finished was cleaned up as complete. It also reads each extracted file back before cutting the archive, and flushes files on Windows 32 at a time (xevrion/hatchzip#304), so OneZip's patched copy no longer carries its own parallel flush; only the public `zip_password_bytes` remains.
 
 ### Fixed
 

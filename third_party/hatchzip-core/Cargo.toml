@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.93"
 name = "hatchzip-core"
-version = "0.1.13"
+version = "0.2.0"
 build = false
 autolib = false
 autobins = false
@@ -52,7 +52,7 @@ rar = [
     "dep:aes",
     "dep:cbc",
     "dep:pbkdf2",
-    "dep:sha2",
+    "dep:getrandom",
 ]
 sevenz-aes256 = ["sevenz-rust2/aes256"]
 sevenz-brotli = ["sevenz-rust2/brotli"]
@@ -65,6 +65,34 @@ sevenz-zstd = ["sevenz-rust2/zstd"]
 [lib]
 name = "hatchzip_core"
 path = "src/lib.rs"
+
+[[example]]
+name = "held_drive"
+path = "examples/held_drive.rs"
+
+[[test]]
+name = "android_names"
+path = "tests/android_names.rs"
+
+[[test]]
+name = "dmg"
+path = "tests/dmg.rs"
+
+[[test]]
+name = "emptied"
+path = "tests/emptied.rs"
+
+[[test]]
+name = "held"
+path = "tests/held.rs"
+
+[[test]]
+name = "kept_rar_volumes"
+path = "tests/kept_rar_volumes.rs"
+
+[[test]]
+name = "sevenz_memory"
+path = "tests/sevenz_memory.rs"
 
 [dependencies.aes]
 version = "0.9.3"
@@ -83,17 +111,30 @@ optional = true
 [dependencies.crc32fast]
 version = "1.5.3"
 
+[dependencies.encoding_rs]
+version = "0.8.42"
+
+[dependencies.flate2]
+version = "1.1.11"
+features = ["zlib-rs"]
+default-features = false
+
 [dependencies.fs4]
 version = "1.1.0"
+
+[dependencies.getrandom]
+version = "0.4.3"
+optional = true
 
 [dependencies.libz-rs-sys]
 version = "0.6.8"
 
 [dependencies.lzma-rust2]
-version = "0.25.0"
+version = "0.26.0"
 features = [
     "std",
     "optimization",
+    "xz",
 ]
 default-features = false
 
@@ -112,13 +153,12 @@ features = ["derive"]
 version = "1.0.154"
 
 [dependencies.sevenz-rust2]
-version = "0.25.0"
+version = "0.27.0"
 features = ["compress"]
 default-features = false
 
 [dependencies.sha2]
 version = "0.11.1"
-optional = true
 
 [dependencies.tar]
 version = "0.4.46"
@@ -147,6 +187,8 @@ version = "0.61.2"
 features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
