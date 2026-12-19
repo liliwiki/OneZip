@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-19
+
+### Security
+
+- An archive whose name is only dots before its extension no longer extracts outside its own new folder. The folder is named after the archive, so `...zip` gave `..`, the folder above, and `..zip` gave `.`, the folder the archive is in. Such archives now get a folder named `...zip-extracted`. A colon in a file name taken from a download link is replaced, so it can't point to another drive.
+
 ## [0.3.3] - 2026-12-16
 
 ### Added
@@ -117,7 +123,8 @@ First release.
 - Modified copy of Peel 0.8.0: WinZip AE-2 encrypted zip entries no longer fail the CRC check, and 7z archives with encrypted file names decrypt their header.
 - Modified copy of lzma-rust2 0.23: the multi-threaded encoders report progress and honour cancellation.
 
-[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/liliwiki/OneZip/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/liliwiki/OneZip/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/liliwiki/OneZip/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/liliwiki/OneZip/compare/v0.3.0...v0.3.1
