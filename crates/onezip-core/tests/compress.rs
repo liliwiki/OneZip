@@ -194,6 +194,46 @@ fn smart_placement_many_roots_get_a_folder() {
     assert_eq!(common::read_tree(&output.join("乙")), common::sample_files());
 }
 
+/// `...zip` 去掉扩展名剩 `..`：解出的文件夹不能跑到压缩包所在文件夹的外面。
+#[test]
+fn an_archive_named_with_dots_stays_in_its_folder() {
+    for (ext, format) in [("zip", Format::Zip), ("7z", Format::SevenZ), ("tar.gz", Format::TarGz)] {
+        for dots in ["..", "."] {
+            for placement in [Placement::Smart, Placement::NewFolder] {
+                for keep_source in [true, false] {
+                    let case = format!("{dots}.{ext} {placement:?} keep={keep_source}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let a = source_tree(&dir.path().join("src"), "甲");
+                    let b = source_tree(&dir.path().join("src"), "乙");
+                    let here = dir.path().join("up").join("here");
+                    fs::create_dir_all(&here).unwrap();
+                    let archive = here.join(format!("{dots}.{ext}"));
+                    onezip_core::compress(
+                        &CompressRequest::new(vec![a, b], archive.clone(), format),
+                        quiet(),
+                        &stop(),
+                    )
+                    .unwrap();
+                    let req = ExtractRequest {
+                        source: Source::Local(archive.clone()),
+                        placement,
+                        keep_source,
+                        keep_free: 0,
+                        ..Default::default()
+                    };
+                    onezip_core::extract(&req, quiet(), &stop(), &mut |_| true).unwrap();
+                    let out = here.join(format!("{dots}.{ext}-extracted"));
+                    assert_eq!(common::read_tree(&out.join("甲")), common::sample_files(), "{case}");
+                    assert_eq!(common::read_tree(&out.join("乙")), common::sample_files(), "{case}");
+                    for folder in [dir.path().join("up"), here.clone()] {
+                        assert!(!folder.join("甲").exists(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn nested_archive_is_unpacked_and_removed() {
     let dir = tempfile::tempdir().unwrap();

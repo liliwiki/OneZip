@@ -99,8 +99,18 @@ pub fn file_name(path: &str) -> &str {
 /// 压缩包名去掉压缩扩展名，用作解压出的文件夹名：
 /// `资料.tar.gz` → `资料`，`game.part1.rar` → `game`，`a.7z.001` → `a`，`x.iso` → `x`。
 /// 认不出扩展名时加 `-extracted`，免得文件夹和压缩包同名。
+///
+/// 结果总是一个普通的文件夹名，拼在所选文件夹后面不会跑到别处：`...zip` 去掉扩展名剩 `..`（上一层），
+/// `..zip` 剩 `.`（压缩包所在的文件夹），Windows 又会去掉末尾的点和空格，所以只剩点和空格时也加
+/// `-extracted`；链接里的名字可能带冒号，`C:` 会被当成盘符，换成 `_`。
 pub fn archive_stem(name: &str) -> String {
     let name = file_name(name);
+    let stem = strip_archive_ext(name);
+    let stem = if stem.chars().all(|c| c == '.' || c == ' ') { format!("{name}-extracted") } else { stem };
+    stem.replace(':', "_")
+}
+
+fn strip_archive_ext(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     // game.part1.rar / game.part01.rar
     if let Some(stem) = lower.strip_suffix(".rar")
@@ -187,6 +197,20 @@ mod tests {
         assert_eq!(compress_stem(&[r"D:\下载\照片 2024"], |_| true), "照片 2024");
         assert_eq!(compress_stem(&[r"D:\下载\a.txt", r"D:\下载\b.txt"], |_| false), "下载");
         assert_eq!(compress_stem(&[r"D:\a.txt", r"D:\b.txt"], |_| false), "压缩包");
+    }
+
+    #[test]
+    fn stems_stay_inside_the_folder() {
+        for name in [
+            "...zip", "..zip", ". .zip", ".. .7z", "  .zip", "...tar.gz", "..tgz", "...7z.001", "...part1.rar",
+            "...cab", "...gz", r"D:\下载\...zip", "https://h.example/...zip",
+        ] {
+            assert_eq!(archive_stem(name), format!("{}-extracted", file_name(name)), "{name}");
+        }
+        assert_eq!(archive_stem("C:.zip"), "C_");
+        assert_eq!(archive_stem("C:evil.tar.gz"), "C_evil");
+        assert_eq!(archive_stem("..a.zip"), "..a");
+        assert_eq!(archive_stem(".config.zip"), ".config");
     }
 
     #[test]
