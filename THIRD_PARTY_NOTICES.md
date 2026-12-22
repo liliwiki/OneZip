@@ -18,12 +18,12 @@ OneZip enables HatchZip's `rar` feature, which compiles the UnRAR source code by
 ### Peel
 
 - Project: Peel (peel-rs) — https://github.com/agouin/peel
-- Version: 0.8.0, Git revision `77d2e34b6138cc6279a5e0d1a64271b07faa0219`, modified
+- Version: 0.8.2, Git revision `84d77451dd3d8712ef152e86f5ec3097a9dec0cb`
 - Location: `third_party/peel/`
 - Copyright: (c) 2026 Andrew Gouin
 - License: MIT OR Apache-2.0 — `third_party/peel/LICENSE-MIT`, `third_party/peel/LICENSE-APACHE`
 - Its RAR5 decoder references libarchive (BSD 2-Clause); see `third_party/peel/NOTICE`.
-- Changes: WinZip AE-2 zip entries skip the CRC check (their CRC is zero by spec; the HMAC is checked), and 7z archives with encrypted file names decrypt their header with the password. See `third_party/peel/ONEZIP-CHANGES.md`.
+- Changes: the source code is unmodified; only the parts needed to build are included, and the entries for two example programs are removed from `Cargo.toml`. See `third_party/peel/ONEZIP-CHANGES.md`.
 
 ### lzma-rust2 0.23
 

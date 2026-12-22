@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the Peel engine from 0.8.0 to 0.8.2. It includes OneZip's two fixes, for WinZip AE-2 encrypted zip entries and for 7z archives with encrypted file names (agouin/peel#34, agouin/peel#35), so OneZip no longer patches Peel's source.
+
 ## [0.3.4] - 2026-12-19
 
 ### Security

@@ -26,8 +26,8 @@ anyhow = "1.0.100"
 hatchzip-core = { version = "=0.2.0", features = ["rar"] }
 
 # 边下载边解压：Peel 的引擎（MIT OR Apache-2.0）。尚未发布到 crates.io，
-# 固定到 agouin/peel 的 v0.8.0 提交。
-peel-rs = { git = "https://github.com/agouin/peel", rev = "77d2e34b6138cc6279a5e0d1a64271b07faa0219" }
+# 固定到 agouin/peel 的 v0.8.2 提交。
+peel-rs = { git = "https://github.com/agouin/peel", rev = "84d77451dd3d8712ef152e86f5ec3097a9dec0cb" }
 
 [profile.release]
 lto = "thin"
@@ -48,7 +48,6 @@ lzma-rust2 = { path = "third_party/lzma-rust2" }
 # 见 third_party/femtovg/ONEZIP-CHANGES.md。
 femtovg = { path = "third_party/femtovg" }
 
-# Peel：WinZip AE-2 加密的 zip 条目 CRC 按规范为 0（由 HMAC 校验），原版仍去比 CRC，
-# 解这类包必定报错。third_party/peel 跳过 AE-2 的 CRC 比较，见其 ONEZIP-CHANGES.md。
+# Peel：v0.8.2 原版源码，只去掉两个示例程序的条目，见 third_party/peel/ONEZIP-CHANGES.md。
 [patch."https://github.com/agouin/peel"]
 peel-rs = { path = "third_party/peel" }
