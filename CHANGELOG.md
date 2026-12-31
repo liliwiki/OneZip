@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-31
+
 ### Security
 
 - Updated 7-Zip's 7z.dll from 26.06 to 26.07, whose release notes say it fixes "some bugs and vulnerabilities". Its source adds checks to the parsers for SquashFS, WIM, UDF, APFS and other formats OneZip opens with it.
@@ -13,11 +15,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - When an ISO has both Rock Ridge and Joliet names, 7z.dll 26.07 may list it by its Rock Ridge names. Finish a paused extraction of such an ISO that keeps the archive before updating, or start it again.
-
-## [0.3.5] - 2026-12-31
-
-### Changed
-
 - Updated the Peel engine from 0.8.0 to 0.8.2. It includes OneZip's two fixes, for WinZip AE-2 encrypted zip entries and for 7z archives with encrypted file names (agouin/peel#34, agouin/peel#35), so OneZip no longer patches Peel's source.
 - Building from source now needs Rust 1.95.
 
