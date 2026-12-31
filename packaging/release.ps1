@@ -39,6 +39,16 @@ function Run([scriptblock]$cmd) {
     try { $out = & $cmd 2>&1 | ForEach-Object { "$_" } } finally { $ErrorActionPreference = $old }
     return @{ Code = $LASTEXITCODE; Out = ($out -join "`n").Trim() }
 }
+# 要联网的 git 命令：连 GitHub 偶尔会断线，退出码非 0 时隔几秒再试，最多 4 次，返回最后一次的结果。
+function RunRetry([scriptblock]$cmd) {
+    $maxTries = 4
+    for ($try = 1; ; $try++) {
+        $result = Run $cmd
+        if ($result.Code -eq 0 -or $try -ge $maxTries) { return $result }
+        Write-Host "第 $try 次失败，$($try * 2) 秒后重试：$($result.Out)" -ForegroundColor DarkYellow
+        Start-Sleep -Seconds ($try * 2)
+    }
+}
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $tag = "v$version"
@@ -51,13 +61,18 @@ $problems = @()
 if ((Run { git status --porcelain }).Out) { $problems += "工作区有没提交的改动" }
 $branch = (Run { git rev-parse --abbrev-ref HEAD }).Out
 if ($branch -ne "main") { $problems += "当前分支是 $branch，不是 main" }
-$fetch = Run { git fetch origin main --tags }
+$fetch = RunRetry { git fetch origin main --tags }
 if ($fetch.Code -ne 0) { $problems += "git fetch 失败：$($fetch.Out)" }
 $head = (Run { git rev-parse HEAD }).Out
 $remote = (Run { git rev-parse origin/main }).Out
 if ($head -ne $remote) { $problems += "HEAD（$($head.Substring(0, 7))）和 origin/main 不同，先推送" }
-$remoteTag = Run { git ls-remote --tags origin "refs/tags/$tag" }
-if ($remoteTag.Out) { $problems += "GitHub 上已有标签 $tag" }
+# Run 把 stderr 也并进 Out，所以先看退出码：连不上时 Out 里是报错，不能当成标签已存在。
+$remoteTag = RunRetry { git ls-remote --tags origin "refs/tags/$tag" }
+if ($remoteTag.Code -ne 0) {
+    $problems += "网络错误，没法确认 GitHub 上有没有标签 ${tag}：$($remoteTag.Out)"
+} elseif ($remoteTag.Out) {
+    $problems += "GitHub 上已有标签 $tag"
+}
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     $problems += "找不到 gh（GitHub CLI）"
 } else {
@@ -157,5 +172,5 @@ $want = @("$setupName $((Get-Item $setup).Length)", "$setupName.sha256 $((Get-It
 foreach ($w in $want) {
     if ($assets -notcontains $w) { Fail "Release 上的文件和本地不一致（缺少 $w），请到网页上检查" }
 }
-Run { git fetch origin --tags } | Out-Null
+RunRetry { git fetch origin --tags } | Out-Null
 Write-Host "`n发布完成：https://github.com/$repo/releases/tag/$tag" -ForegroundColor Green
