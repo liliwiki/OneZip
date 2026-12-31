@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-31
+
 ### Changed
 
 - Updated the Peel engine from 0.8.0 to 0.8.2. It includes OneZip's two fixes, for WinZip AE-2 encrypted zip entries and for 7z archives with encrypted file names (agouin/peel#34, agouin/peel#35), so OneZip no longer patches Peel's source.
@@ -138,7 +140,8 @@ First release.
 - Modified copy of Peel 0.8.0: WinZip AE-2 encrypted zip entries no longer fail the CRC check, and 7z archives with encrypted file names decrypt their header.
 - Modified copy of lzma-rust2 0.23: the multi-threaded encoders report progress and honour cancellation.
 
-[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/liliwiki/OneZip/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/liliwiki/OneZip/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/liliwiki/OneZip/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/liliwiki/OneZip/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/liliwiki/OneZip/compare/v0.3.1...v0.3.2
