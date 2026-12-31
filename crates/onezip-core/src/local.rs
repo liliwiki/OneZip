@@ -7,7 +7,7 @@
 use onezip_i18n::t;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use hatchzip_core::archive::Kind;
@@ -261,7 +261,11 @@ fn extract_one(
         State::Resume(job, journal) => {
             let keep = session::keeps_archive(&journal, req.keep_source)?;
             check_space(&job, &journal.output, true, req.keep_free, keep)?;
-            session::clear_uncommitted(&job, &journal.output)?;
+            let cleared = session::clear_uncommitted(&job, &journal.output, Some(&**stop));
+            if cleared.is_err() && stop.load(Ordering::Relaxed) {
+                return Ok((Outcome::Paused, None));
+            }
+            cleared?;
             (job, journal, true)
         }
         State::Fresh(job, default_out) => {

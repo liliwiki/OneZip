@@ -7,15 +7,18 @@
 //!
 //! A resume point is always inside that one file, so it is journaled as a
 //! [`TarAt::File`] at data offset 0, with the decoded offset as both the
-//! tar position and the bytes written. Nothing in the journal or the engine
-//! needs to know the stream is not a tar.
+//! tar position and the bytes written. The engine can leave holes in the
+//! output, but the journal still counts the full length.
 
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Result, anyhow, bail};
 
+use super::accounted::Notes;
 use super::targz::{BUF, Event, Feed, TarAt, TarStream};
 use super::{Item, Kind};
+use crate::folders;
 use crate::journal::Resume;
 
 /// The one file a raw stream extracts to.
@@ -28,6 +31,11 @@ pub(super) struct Raw {
     /// size). The scan counts it as it decodes, every check verified, and
     /// [`counted`] sets it before anything is extracted.
     pub size: Option<u64>,
+    /// The compressed file's own modification time, which gzip, bzip2, xz
+    /// and zstd give the file they unpack. In place it would be lost with the
+    /// archive. A resumed run takes it from its journal, since the archive's
+    /// time changes with the first byte that is freed.
+    pub mtime: Option<SystemTime>,
 }
 
 impl Raw {
@@ -37,7 +45,7 @@ impl Raw {
             size: self.size.unwrap_or(0),
             kind: Kind::File,
             mode: None,
-            mtime: None,
+            mtime: self.mtime,
         }
     }
 }
@@ -66,9 +74,18 @@ pub(super) fn output_name(primary: &Path, suffixes: &[&str]) -> PathBuf {
         .iter()
         .find(|s| lower.ends_with(*s) && name.len() > s.len())
         .map(|s| name[..name.len() - s.len()].to_string());
-    match stripped {
-        Some(stem) if !stem.chars().all(|c| c == '.' || c == ' ') => PathBuf::from(stem),
-        _ => PathBuf::from(format!("{file_name}.out")),
+    let usable = |s: &str| {
+        !s.chars().all(|c| c == '.' || c == ' ')
+            && super::safe_unix_path(s).as_deref() == Some(Path::new(s))
+    };
+    if let Some(stem) = stripped.filter(|s| usable(s)) {
+        return PathBuf::from(stem);
+    }
+    let fallback = format!("{file_name}.out");
+    if usable(&fallback) {
+        PathBuf::from(fallback)
+    } else {
+        PathBuf::from("output")
     }
 }
 
@@ -126,6 +143,8 @@ pub(super) fn resumed(r: &Resume, size: Option<u64>) -> Result<Raw> {
     let TarAt::File {
         path,
         size: journaled,
+        mtime,
+        mtime_nanos,
         data_start: 0,
         ..
     } = &s.at
@@ -134,7 +153,7 @@ pub(super) fn resumed(r: &Resume, size: Option<u64>) -> Result<Raw> {
     };
     // One plain name, which the archive's own name always gives, and one
     // the tar path's check takes as it is.
-    let safe = super::safe_path(&path.to_string_lossy()).as_ref() == Some(path);
+    let safe = super::safe_unix_path(&path.to_string_lossy()).as_ref() == Some(path);
     let mut parts = path.components();
     if !safe || !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
         return Err(inconsistent());
@@ -145,6 +164,7 @@ pub(super) fn resumed(r: &Resume, size: Option<u64>) -> Result<Raw> {
     Ok(Raw {
         path: path.clone(),
         size: Some(*journaled),
+        mtime: mtime.and_then(|secs| folders::from_epoch((secs, *mtime_nanos))),
     })
 }
 
@@ -276,18 +296,31 @@ impl<F: Feed> RawStream<F> {
         let size = self
             .size
             .ok_or_else(|| anyhow!("the compressed file's size is not known yet"))?;
+        let mtime = self.item.mtime.map(folders::to_epoch);
         let at = TarAt::File {
             path: self.item.path.clone(),
             size,
             mode: None,
-            mtime: None,
+            mtime: mtime.map(|(secs, _)| secs),
             data_start: 0,
+            mtime_nanos: mtime.map_or(0, |(_, nanos)| nanos),
         };
         self.feed.point(self.out, at, self.out)
     }
 
     pub(super) fn point_byte(&self) -> Option<u64> {
         self.feed.point_byte()
+    }
+
+    pub(super) fn keep_state(&mut self, keep: super::Keep<'_>) -> Result<bool> {
+        self.feed.keep_state(keep)
+    }
+
+    pub(super) fn notes(&self) -> Notes {
+        Notes {
+            unlisted: self.feed.passed_over(),
+            attributes: false,
+        }
     }
 }
 
@@ -312,6 +345,14 @@ impl<F: Feed> Body<F> {
         }
     }
 
+    /// See [`super::SolidWalker::limit`]. One file hands every byte it
+    /// decodes out as data, which the scan counts itself.
+    pub(super) fn limit(&mut self, budget: super::storage::Budget) {
+        if let Body::Tar(t) = self {
+            t.limit(budget);
+        }
+    }
+
     pub(super) fn point(&self) -> Result<Resume> {
         match self {
             Body::Tar(t) => t.point(),
@@ -323,6 +364,22 @@ impl<F: Feed> Body<F> {
         match self {
             Body::Tar(t) => t.point_byte(),
             Body::Raw(r) => r.point_byte(),
+        }
+    }
+
+    /// See [`super::SolidWalker::keep_state`].
+    pub(super) fn keep_state(&mut self, keep: super::Keep<'_>) -> Result<bool> {
+        match self {
+            Body::Tar(t) => t.keep_state(keep),
+            Body::Raw(r) => r.keep_state(keep),
+        }
+    }
+
+    /// See [`super::SolidWalker::notes`].
+    pub(super) fn notes(&self) -> Notes {
+        match self {
+            Body::Tar(t) => t.notes(),
+            Body::Raw(r) => r.notes(),
         }
     }
 }
@@ -341,6 +398,11 @@ mod tests {
         assert_eq!(name("data.bin"), Path::new("data.bin.out"));
         assert_eq!(name(".xz"), Path::new(".xz.out"));
         assert_eq!(name("...xz"), Path::new("...xz.out"));
+        #[cfg(unix)]
+        {
+            assert_eq!(name("c:.xz"), Path::new("c:.xz.out"));
+            assert_eq!(name(r"a\..\b.xz"), Path::new("output"));
+        }
         let zst = |n: &str| output_name(Path::new(n), &[".zst", ".zstd"]);
         assert_eq!(zst("disk.iso.zst"), Path::new("disk.iso"));
         assert_eq!(zst("disk.iso.zstd"), Path::new("disk.iso"));

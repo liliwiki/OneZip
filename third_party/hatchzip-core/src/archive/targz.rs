@@ -27,10 +27,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use super::accounted::{Accounted, Notes, header_notes, record_notes};
 use super::resumable::{GzPoint, Gzip};
 use super::storage::Storage;
-use super::{Format, Item, Kind, Opened, Sink, SolidStream, SolidWalker, Unit, Worker, safe_path};
-use crate::fsutil;
+use super::{
+    Format, Item, Kind, Opened, Sink, SolidStream, SolidWalker, Unit, Worker, safe_unix_path,
+};
+use crate::folders;
 use crate::journal::Resume;
 
 pub const NAME: &str = "tar.gz";
@@ -90,7 +93,90 @@ pub struct StreamPoint {
     /// Offset of the point in the uncompressed tar.
     pub tar_pos: u64,
     pub at: TarAt,
+    /// Xz: the point is inside block `block`, between two LZMA2 chunks, and
+    /// decoding goes on from a saved decoder state rather than from a block
+    /// header. Zstd: the same inside the stream's one frame, between two of
+    /// its blocks. Builds before it never write it, and a journal holding
+    /// one is written as a version they refuse (see
+    /// `journal::INSIDE_POINT_VERSION`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<Inside>,
 }
+
+/// A point inside an xz block or a zstd frame: what the decoder needs
+/// besides the archive bytes from the point on. See docs/how-it-works.md,
+/// "Inside one xz block or zstd frame".
+///
+/// Two are equal when the journal would record them the same: `state_file`
+/// is where a load found the snapshot, not part of the point. A held run
+/// compares the journal it loaded with the one on the disk, parsed afresh,
+/// and must find them the same.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Inside {
+    /// The block's output before the point.
+    pub out: u64,
+    /// The block's CRC-32 or CRC-64 over that output, which its stored
+    /// check is compared with at the block's end. 0 for zstd, whose check
+    /// is in `xxh64`.
+    pub check: u64,
+    /// The LZMA2 dictionary size the decoder was made with, or the zstd
+    /// frame's window. The header that names it lies before the point and
+    /// may be freed. (A zstd snapshot carries the frame header too; this is
+    /// what the space plan and the cap read without it.)
+    pub dict: u32,
+    /// Zstd: the frame's XXH64 state over the output before the point, which
+    /// its stored checksum is compared with at the frame's end (see
+    /// `tarzst::xxh64`). Empty for xz.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "hex")]
+    pub xxh64: Vec<u8>,
+    /// Which snapshot file holds the decoder state (`Paths::state`), and
+    /// its length and SHA-256.
+    pub slot: u8,
+    pub len: u64,
+    #[serde(with = "hex")]
+    pub sha256: Vec<u8>,
+    /// How much output the point was checked against when it was taken (a
+    /// decoder restored from the file read back gave the same as the one
+    /// that went on), and its SHA-256: a resumed decoder must give it too.
+    pub next_len: u64,
+    #[serde(with = "hex")]
+    pub next_sha256: Vec<u8>,
+    /// Where the snapshot file is, set when the journal is loaded. It is
+    /// read and checked only by a walk that decodes from the point, so a
+    /// restore, or a look at the journal, works without it. Never written
+    /// into the journal.
+    #[serde(skip)]
+    pub state_file: Option<PathBuf>,
+}
+
+impl PartialEq for Inside {
+    fn eq(&self, other: &Self) -> bool {
+        // Every recorded field; `state_file` is left out on purpose.
+        let Self {
+            out,
+            check,
+            dict,
+            xxh64,
+            slot,
+            len,
+            sha256,
+            next_len,
+            next_sha256,
+            state_file: _,
+        } = self;
+        *out == other.out
+            && *check == other.check
+            && *dict == other.dict
+            && *xxh64 == other.xxh64
+            && *slot == other.slot
+            && *len == other.len
+            && *sha256 == other.sha256
+            && *next_len == other.next_len
+            && *next_sha256 == other.next_sha256
+    }
+}
+
+impl Eq for Inside {}
 
 /// Which compressed-stream codec owns a resume point. The stream state it
 /// carries belongs to exactly one; a point read under another kind is
@@ -132,6 +218,10 @@ pub enum TarAt {
         mode: Option<u32>,
         /// Seconds from 1970, negative before it.
         mtime: Option<i64>,
+        /// What a pax archive's time has past that second, 0 in a journal
+        /// of a version that did not keep it.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        mtime_nanos: u32,
         data_start: u64,
     },
     /// Inside bytes that extract to nothing: padding, or the data of an
@@ -139,6 +229,10 @@ pub enum TarAt {
     Skip { left: u64 },
     /// Past the end-of-archive marker, where only zeros may follow.
     End,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What a scan measured about the output, relative to where it started, in
@@ -158,6 +252,16 @@ pub struct Profile {
     /// between the start or end and the nearest one: how far the output can
     /// run ahead before anything can be freed.
     pub gap: u64,
+    /// The snapshot files a stream with points inside an xz block or a
+    /// zstd frame keeps next to its journal: two of the largest state it can
+    /// save, one in force while the next is written. 0 for every other
+    /// stream.
+    pub side: u64,
+    /// `lead` and `gap` are worked out, not measured: the scan's decoder
+    /// had no points where a run that frees the archive takes them (inside
+    /// a zstd frame).
+    pub estimated: bool,
+    pub notes: Notes,
 }
 
 pub struct Solid {
@@ -233,9 +337,22 @@ pub(super) trait Feed {
     /// The archive byte a resume point here would restart in. Cheap, for
     /// the scan, which only measures.
     fn point_byte(&self) -> Option<u64>;
+    /// See [`super::SolidWalker::keep_state`].
+    fn keep_state(&mut self, _keep: super::Keep<'_>) -> Result<bool> {
+        Ok(true)
+    }
+    /// Whether the compressed stream held something besides the data it
+    /// decodes to.
+    fn passed_over(&self) -> bool {
+        false
+    }
 }
 
 impl Feed for Gzip {
+    fn passed_over(&self) -> bool {
+        self.extra
+    }
+
     fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.read(buf)
     }
@@ -264,6 +381,7 @@ impl Feed for Gzip {
                 combined_crc: None,
                 tar_pos,
                 at,
+                inside: None,
             })),
         })
     }
@@ -288,9 +406,31 @@ pub(super) struct TarStream<F: Feed> {
     restartable: bool,
     /// A file a resumed run continues, announced by the first event.
     resumed: Option<(Item, u64)>,
+    notes: Notes,
+    /// While what is skipped is a pax global header's data, that data so
+    /// far, up to [`MAX_HEADER`] of it.
+    global: Option<Vec<u8>>,
+    /// Checked at every fill against everything decoded, which includes
+    /// what no event reports: skipped entries, dropped headers and the
+    /// trailer (see [`super::SolidWalker::limit`]).
+    budget: Option<super::storage::Budget>,
 }
 
 impl<F: Feed> TarStream<F> {
+    /// What the walk passed over so far; see [`Notes`].
+    pub(super) fn notes(&self) -> Notes {
+        Notes {
+            unlisted: self.notes.unlisted || self.feed.passed_over(),
+            ..self.notes
+        }
+    }
+
+    fn begin(&mut self, held: &[u8]) -> Result<Option<Event<'static>>> {
+        self.notes.add(header_notes(held));
+        self.global = (held[held.len() - 512 + 156] == b'g').then(Vec::new);
+        begin_entry(&mut self.tar_pos, &mut self.state, held)
+    }
+
     /// Builds the tar side of a walk from `from`, or from the start. `from`
     /// must belong to `feed`'s kind of stream; the caller checks that.
     pub(super) fn new(feed: F, from: Option<&Resume>) -> Result<Self> {
@@ -301,6 +441,14 @@ impl<F: Feed> TarStream<F> {
                     anyhow!("the journal's resume point does not belong to a compressed tar")
                 })?;
                 let (state, resumed) = resumed_state(s, r.written)?;
+                // The position only grows from here, so it needs room to. No
+                // tar comes near half of what a `u64` holds.
+                if s.tar_pos > u64::MAX / 2 {
+                    bail!(
+                        "the journal's resume point is past the end of any tar; the archive \
+                         will not be modified"
+                    );
+                }
                 (s.tar_pos, state, resumed)
             }
         };
@@ -313,7 +461,15 @@ impl<F: Feed> TarStream<F> {
             state,
             restartable: false,
             resumed,
+            notes: Notes::default(),
+            global: None,
+            budget: None,
         })
+    }
+
+    /// See [`super::SolidWalker::limit`].
+    pub(super) fn limit(&mut self, budget: super::storage::Budget) {
+        self.budget = Some(budget);
     }
 
     /// Turns header records already held into an entry, when enough of them
@@ -335,7 +491,7 @@ impl<F: Feed> TarStream<F> {
                     State::Header(held) => held,
                     _ => unreachable!("held_header saw a header state"),
                 };
-                begin_entry(&mut self.tar_pos, &mut self.state, &held)
+                self.begin(&held)
             }
         }
     }
@@ -376,6 +532,12 @@ impl<F: Feed> TarStream<F> {
                 if n == 0 {
                     return end_state(&self.state);
                 }
+                if self
+                    .budget
+                    .is_some_and(|b| b.exceeded(0, self.tar_pos.saturating_add(n as u64)))
+                {
+                    return Err(super::OverBudget.into());
+                }
                 self.pos = 0;
                 self.len = n;
                 self.restartable = self.feed.restartable();
@@ -392,6 +554,19 @@ impl<F: Feed> TarStream<F> {
                 State::Skip(left) => {
                     let n = (*left).min(avail);
                     *left -= n;
+                    let passed = &self.buf[self.pos..self.pos + n as usize];
+                    match &mut self.global {
+                        Some(records) if (records.len() as u64 + n) <= MAX_HEADER => {
+                            records.extend_from_slice(passed);
+                            if *left == 0 {
+                                self.notes.add(record_notes(records, true));
+                            }
+                        }
+                        // More than any records hold.
+                        Some(_) => self.notes.unlisted = true,
+                        None if self.notes.unlisted => {}
+                        None => self.notes.unlisted = passed.iter().any(|&b| b != 0),
+                    }
                     self.pos += n as usize;
                     self.tar_pos += n;
                 }
@@ -416,8 +591,7 @@ impl<F: Feed> TarStream<F> {
                     Group::End => self.state = State::Trailer,
                     Group::Complete => {
                         let held = std::mem::take(held);
-                        if let Some(event) = begin_entry(&mut self.tar_pos, &mut self.state, &held)?
-                        {
+                        if let Some(event) = self.begin(&held)? {
                             return Ok(event);
                         }
                     }
@@ -433,16 +607,20 @@ impl<F: Feed> TarStream<F> {
             State::Header(_) => (0, TarAt::Boundary),
             State::File {
                 item, data_start, ..
-            } => (
-                self.tar_pos - data_start,
-                TarAt::File {
-                    path: item.path.clone(),
-                    size: item.size,
-                    mode: item.mode,
-                    mtime: item.mtime.and_then(fsutil::epoch_secs),
-                    data_start: *data_start,
-                },
-            ),
+            } => {
+                let mtime = item.mtime.map(folders::to_epoch);
+                (
+                    self.tar_pos - data_start,
+                    TarAt::File {
+                        path: item.path.clone(),
+                        size: item.size,
+                        mode: item.mode,
+                        mtime: mtime.map(|(secs, _)| secs),
+                        mtime_nanos: mtime.map_or(0, |(_, nanos)| nanos),
+                        data_start: *data_start,
+                    },
+                )
+            }
             State::Skip(left) => (0, TarAt::Skip { left: *left }),
             State::Trailer => (0, TarAt::End),
         };
@@ -453,6 +631,11 @@ impl<F: Feed> TarStream<F> {
     /// the scan, which only measures.
     pub(super) fn point_byte(&self) -> Option<u64> {
         self.feed.point_byte()
+    }
+
+    /// See [`super::SolidWalker::keep_state`].
+    pub(super) fn keep_state(&mut self, keep: super::Keep<'_>) -> Result<bool> {
+        self.feed.keep_state(keep)
     }
 }
 
@@ -523,6 +706,8 @@ pub(super) fn begin_entry(
     state: &mut State,
     held: &[u8],
 ) -> Result<Option<Event<'static>>> {
+    let mut held = held.to_vec();
+    super::tar::settle_label(&mut held);
     let last = &held[held.len() - 512..];
     if last[156] == b'S' {
         let name = ::tar::Header::from_byte_slice(last)
@@ -533,13 +718,13 @@ pub(super) fn begin_entry(
             String::from_utf8_lossy(&name)
         );
     }
-    let mut archive = ::tar::Archive::new(Cursor::new(held));
+    let mut archive = ::tar::Archive::new(Cursor::new(&held));
     let mut entries = archive.entries().context("reading the tar headers")?;
     let mut e = entries
         .next()
         .ok_or_else(|| anyhow!("reading the tar headers: an entry is incomplete"))?
         .context("reading the tar headers")?;
-    let size = e.size();
+    let size = super::tar::data_size(&mut e)?;
     let described = super::tar::describe(&mut e)?;
     let data_start = *tar_pos;
     let span = size
@@ -598,18 +783,43 @@ pub(super) fn end_state(state: &State) -> Result<Event<'static>> {
 pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Option<(Item, u64)>)> {
     Ok(match &s.at {
         TarAt::Boundary => (State::Header(Vec::new()), None),
-        TarAt::Skip { left } => (State::Skip(*left), None),
+        TarAt::Skip { left } => {
+            if s.tar_pos.checked_add(*left).is_none() {
+                bail!(
+                    "the journal's resume point is inconsistent; the archive will not be modified"
+                );
+            }
+            (State::Skip(*left), None)
+        }
         TarAt::End => (State::Trailer, None),
         TarAt::File {
             path,
             size,
             mode,
             mtime,
+            mtime_nanos,
             data_start,
         } => {
             let done = s.tar_pos.checked_sub(*data_start);
-            let safe = safe_path(&path.to_string_lossy()).as_ref() == Some(path);
+            let safe = safe_unix_path(&path.to_string_lossy()).as_ref() == Some(path);
             if done != Some(written) || written > *size || !safe {
+                bail!(
+                    "the journal's resume point is inconsistent; the archive will not be modified"
+                );
+            }
+            if size.checked_next_multiple_of(4096).is_none() {
+                bail!(
+                    "the journal's resume point names a file too large to pad; the \
+                         archive will not be modified"
+                );
+            }
+            let span = size.checked_next_multiple_of(512).ok_or_else(|| {
+                anyhow!(
+                    "the journal's resume point names a file too large to pad; the \
+                         archive will not be modified"
+                )
+            })?;
+            if data_start.checked_add(span).is_none() {
                 bail!(
                     "the journal's resume point is inconsistent; the archive will not be modified"
                 );
@@ -619,18 +829,13 @@ pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Opt
                 size: *size,
                 kind: Kind::File,
                 mode: *mode,
-                mtime: mtime.and_then(fsutil::from_epoch_secs),
+                mtime: mtime.and_then(|secs| folders::from_epoch((secs, *mtime_nanos))),
             };
             let state = State::File {
                 item: item.clone(),
                 data_start: *data_start,
                 left: size - written,
-                pad: size.checked_next_multiple_of(512).ok_or_else(|| {
-                    anyhow!(
-                        "the journal's resume point names a file too large to pad; the \
-                             archive will not be modified"
-                    )
-                })? - size,
+                pad: span - size,
             };
             (state, Some((item, written)))
         }
@@ -707,12 +912,20 @@ impl SolidWalker for Walker {
         self.next(max)
     }
 
+    fn limit(&mut self, budget: super::storage::Budget) {
+        self.inner.limit(budget);
+    }
+
     fn point(&self) -> Result<Resume> {
         self.point()
     }
 
     fn point_byte(&self) -> Option<u64> {
         self.point_byte()
+    }
+
+    fn notes(&self) -> Notes {
+        self.inner.notes()
     }
 }
 
@@ -752,6 +965,7 @@ fn raw_of(storage: &Storage, from: Option<&Resume>) -> Result<super::raw::Raw> {
         None => Ok(super::raw::Raw {
             path: super::raw::output_name(storage.primary(), &[".gz"]),
             size: None,
+            mtime: storage.modified(),
         }),
     }
 }
@@ -783,7 +997,7 @@ fn open_as(storage: &Arc<Storage>, from: Option<&Resume>, is_raw: bool) -> Resul
         Ok(scanned)
     })();
     let (items, profile) = read
-        .map_err(|e| anyhow::Error::new(super::Damaged(e)))
+        .map_err(super::Damaged::unless_over_budget)
         .with_context(|| format!("checking {name} (nothing was changed)"))?;
     solid.profile = profile;
     Ok(Opened {
@@ -813,6 +1027,11 @@ impl Format for TarGz {
 
     fn solid(&self) -> Option<&dyn SolidStream> {
         Some(&self.solid)
+    }
+
+    fn accounted(&self, _units: &[Unit]) -> Result<Option<Accounted>> {
+        let len = self.solid.storage.original_len();
+        Ok(self.solid.profile.notes.of_stream(len))
     }
 }
 
@@ -1093,6 +1312,7 @@ mod tests {
             combined_crc: None,
             tar_pos: 0,
             at: TarAt::Boundary,
+            inside: None,
         };
         let json = serde_json::to_value(&point).unwrap();
         for field in [
@@ -1111,5 +1331,109 @@ mod tests {
             json.get("combined_crc").is_none(),
             "combined_crc is new and stays out"
         );
+    }
+
+    /// The position only grows as the walk goes on, so a journal that puts
+    /// the point near the end of what a `u64` holds is refused before
+    /// anything is read.
+    #[test]
+    fn a_point_past_the_end_of_any_tar_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tar.gz");
+        std::fs::write(&path, tar_gz(&[("one.txt", b"first")])).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let resume = |tar_pos| Resume {
+            unit: 0,
+            written: 0,
+            bit: 0,
+            crc: 0,
+            stream: Some(Box::new(StreamPoint {
+                kind: CodecKind::Gzip,
+                member_start: true,
+                member_crc: 0,
+                member_len: 0,
+                window: Vec::new(),
+                block: 0,
+                level: None,
+                combined_crc: None,
+                tar_pos,
+                at: TarAt::Boundary,
+                inside: None,
+            })),
+        };
+        assert!(open(&storage, Some(&resume(0))).is_ok());
+        let e = open(&storage, Some(&resume(u64::MAX))).err().unwrap();
+        assert!(
+            format!("{e:#}").contains("past the end of any tar"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn resumed_file_size_overflowing_4096_rounding_returns_error() {
+        let overflow_size = u64::MAX - 511;
+        let point = StreamPoint {
+            kind: CodecKind::Gzip,
+            member_start: true,
+            member_crc: 0,
+            member_len: 0,
+            window: Vec::new(),
+            block: 0,
+            level: None,
+            combined_crc: None,
+            tar_pos: overflow_size,
+            at: TarAt::File {
+                path: PathBuf::from("huge.bin"),
+                size: overflow_size,
+                mode: None,
+                mtime: None,
+                mtime_nanos: 0,
+                data_start: 0,
+            },
+            inside: None,
+        };
+        let err = match resumed_state(&point, overflow_size) {
+            Ok(_) => panic!("expected error for size = u64::MAX - 511"),
+            Err(e) => e,
+        };
+        assert!(format!("{err:#}").contains("too large to pad"), "{err:#}");
+
+        let max_valid = u64::MAX - 4095;
+        let valid_point = StreamPoint {
+            tar_pos: max_valid,
+            at: TarAt::File {
+                path: PathBuf::from("max_aligned.bin"),
+                size: max_valid,
+                mode: None,
+                mtime: None,
+                mtime_nanos: 0,
+                data_start: 0,
+            },
+            ..point
+        };
+        assert!(resumed_state(&valid_point, max_valid).is_ok());
+
+        // `data_start + span` overflows even when `size` fits 4096-byte rounding.
+        let shifted = StreamPoint {
+            tar_pos: 4096,
+            at: TarAt::File {
+                path: PathBuf::from("shifted.bin"),
+                size: max_valid,
+                mode: None,
+                mtime: None,
+                mtime_nanos: 0,
+                data_start: 4096,
+            },
+            ..valid_point
+        };
+        assert!(resumed_state(&shifted, 0).is_err());
+
+        // `TarAt::Skip` whose remaining bytes overflow `tar_pos`.
+        let skip_overflow = StreamPoint {
+            tar_pos: u64::MAX - 10,
+            at: TarAt::Skip { left: 100 },
+            ..shifted
+        };
+        assert!(resumed_state(&skip_overflow, 0).is_err());
     }
 }

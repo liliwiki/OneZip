@@ -428,6 +428,9 @@ pub struct Gzip {
     crc: crc32fast::Hasher,
     len: u64,
     done: bool,
+    /// A member header had an extra field other than the block size that
+    /// BGZF (`bgzip`) writes, which says nothing of the data.
+    pub(super) extra: bool,
 }
 
 impl Gzip {
@@ -449,6 +452,7 @@ impl Gzip {
             crc: crc32fast::Hasher::new_with_initial(at.crc),
             len: at.len,
             done: false,
+            extra: false,
         })
     }
 
@@ -472,7 +476,9 @@ impl Gzip {
             }
             let n = self.z.read(buf)?;
             self.crc.update(&buf[..n]);
-            self.len += n as u64;
+            // The trailer holds the length modulo 2^32, so one a journal
+            // gives that wraps here still compares as it should.
+            self.len = self.len.wrapping_add(n as u64);
             if self.z.done {
                 self.z.give_back_unused();
                 self.trailer()?;
@@ -565,10 +571,16 @@ impl Gzip {
         if flags & 4 != 0 {
             let (a, b) = (self.byte()?, self.byte()?);
             head.update(&[a, b]);
-            for _ in 0..u16::from_le_bytes([a, b]) {
+            let len = u16::from_le_bytes([a, b]);
+            let mut start = [0; 4];
+            for i in 0..len {
                 let b = self.byte()?;
                 head.update(&[b]);
+                if let Some(s) = start.get_mut(usize::from(i)) {
+                    *s = b;
+                }
             }
+            self.extra |= len > 0 && (len, start) != (6, *b"BC\x02\x00");
         }
         // The file name, then the comment, each ending in a zero byte. Real
         // ones are short; a longer one is refused rather than read to the
@@ -1103,6 +1115,27 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// How much of a member came before a point is a number from the journal.
+    /// One that leaves no room for the rest fails the member's own length
+    /// check, as any other wrong one does.
+    #[test]
+    fn a_member_length_no_member_has_fails_its_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.gz");
+        let data = text(600_000);
+        std::fs::write(&path, gzip_member(&data, 6, 0)).unwrap();
+        let points = gzip_points(&path, &GzPoint::start(), &data, 4096);
+        let (point, at) = points.iter().find(|(p, _)| !p.member_start).unwrap();
+        let (_storage, mut g) = open_gzip(&path, point);
+        assert!(gzip_decode_all(&mut g).unwrap() == data[*at..]);
+        let long = GzPoint {
+            len: u64::MAX,
+            ..point.clone()
+        };
+        let (_storage, mut g) = open_gzip(&path, &long);
+        gzip_decode_all(&mut g).unwrap_err();
     }
 
     /// FTEXT, FHCRC, FEXTRA, FNAME and FCOMMENT in every combination, on a

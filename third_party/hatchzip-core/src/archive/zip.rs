@@ -4,7 +4,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use ::zip::extra_fields::ExtraField;
 use ::zip::read::{ArchiveOffset, Config, ZipArchiveMetadata};
@@ -12,7 +12,8 @@ use ::zip::result::ZipError;
 use ::zip::{CompressionMethod, ZipArchive};
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::names::NameEncoding;
+use super::accounted::Accounted;
+use super::names::{NameEncoding, NameMode};
 use super::storage::{self, Part, Reader, Storage, Tail};
 use super::{
     Codec, Damaged, Format, Item, Kind, Opened, PasswordNeeded, Proof, Sink, Stream, Unit,
@@ -34,6 +35,12 @@ struct Zip {
     duplicate: Option<String>,
     /// What names that are not UTF-8 were read as, if there are any.
     names: Option<NameEncoding>,
+    /// Whether an explicit `--name-encoding` decoded unflagged non-ASCII names
+    /// whose bytes were valid UTF-8.
+    names_explicit: bool,
+    /// Whether `names` was detected rather than given, so a resume reads
+    /// only names that are not UTF-8 with it.
+    names_auto: bool,
 }
 
 /// Opens the archive. The zip crate defaults to scanning the whole file for
@@ -97,12 +104,13 @@ fn open_index<R: Read + Seek>(mut make: impl FnMut() -> R) -> Result<ZipArchive<
     Ok(unsafe { ZipArchive::unsafe_new_with_metadata(reader, meta) })
 }
 
-/// `names` is how names that are not UTF-8 are read: detected when `None`.
-pub fn open(
+/// `names` is how unflagged names are read: detected when [`NameMode::Auto`].
+pub(crate) fn open(
     storage: &Arc<Storage>,
     tail: Option<Arc<Tail>>,
     password: Option<&str>,
-    names: Option<NameEncoding>,
+    names: NameMode,
+    rename_rule: crate::renames::RenameRule<'_>,
 ) -> Result<Opened> {
     if tail.is_none() {
         refuse_lone_segment(storage)?;
@@ -113,8 +121,8 @@ pub fn open(
     } else {
         open_archive(move || storage.reader(tail.clone()))?
     };
-    let ((tail_start, duplicate), refusal) = match resuming {
-        Some(t) => ((t.start, None), None),
+    let ((tail_start, refusals), doubt) = match resuming {
+        Some(t) => ((t.start, Refusals::default()), None),
         None => {
             // A `.zip.001` set ends with its end record; a part after it
             // has the set's name and nothing else of it.
@@ -129,8 +137,20 @@ pub fn open(
             )
         }
     };
-    let refusals = Refusals { refusal, duplicate };
-    listing("zip", storage, zip, tail_start, password, refusals, names)
+    let refusals = Refusals {
+        refusal: refusals.refusal.or(doubt),
+        duplicate: refusals.duplicate,
+    };
+    listing(
+        "zip",
+        storage,
+        zip,
+        tail_start,
+        password,
+        refusals,
+        names,
+        rename_rule,
+    )
 }
 
 /// What [`Zip::refuses_in_place`] and [`Zip::refuses_extraction`] say.
@@ -147,23 +167,31 @@ struct Refusals {
 fn fresh_checks<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     records: Reader,
-) -> Result<(u64, Option<String>)> {
+) -> Result<(u64, Refusals)> {
     if zip.has_overlapping_entries()? {
         bail!(
             "entries in this archive overlap, which in-place extraction \
              cannot handle safely"
         );
     }
-    let duplicate = check_records(records, zip.central_directory_start())?;
+    let (duplicate, walked) = check_records(records, zip.central_directory_start())?;
+    let refusal = (walked != zip.len() && duplicate.is_none()).then(|| {
+        format!(
+            "this ZIP's central directory holds {walked} entries, but its end record lists {}, \
+             so extracting in place would lose the unlisted entries",
+            zip.len()
+        )
+    });
     let mut end = 0;
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i)?;
         end = end.max(f.data_start().unwrap_or(f.header_start()) + f.compressed_size());
     }
-    Ok((end, duplicate))
+    Ok((end, Refusals { refusal, duplicate }))
 }
 
 /// The units of an opened ZIP, plain or split: one per entry.
+#[allow(clippy::too_many_arguments)]
 fn listing<R: Read + Seek>(
     name: &'static str,
     storage: &Arc<Storage>,
@@ -171,9 +199,11 @@ fn listing<R: Read + Seek>(
     tail_start: u64,
     password: Option<&str>,
     refusals: Refusals,
-    names: Option<NameEncoding>,
+    names: NameMode,
+    rename_rule: crate::renames::RenameRule<'_>,
 ) -> Result<Opened> {
-    let (units, names) = units(&mut zip, names)?;
+    let auto = matches!(names, NameMode::Auto | NameMode::Detected(_));
+    let (units, names, names_explicit) = units(&mut zip, names, rename_rule)?;
     Ok(Opened {
         name,
         format: Box::new(Zip {
@@ -184,6 +214,8 @@ fn listing<R: Read + Seek>(
             refusal: refusals.refusal,
             duplicate: refusals.duplicate,
             names,
+            names_explicit,
+            names_auto: auto && names.is_some(),
         }),
         units,
         tail_start,
@@ -200,15 +232,21 @@ pub(crate) fn read_back<R: Read + Seek>(mut make: impl FnMut() -> R) -> Result<V
     if zip.has_overlapping_entries()? {
         bail!("entries in the archive overlap");
     }
-    units(&mut zip, None).map(|(units, _)| units)
+    units(
+        &mut zip,
+        NameMode::Auto,
+        crate::renames::RenameRule::Default,
+    )
+    .map(|(units, _, _)| units)
 }
 
-/// The units, and the encoding names that are not UTF-8 were read in, if
-/// there are any: `names`, or what [`super::names::detect`] makes of them.
+/// The units, the encoding unflagged names were read in (if any), and whether
+/// an explicit encoding decoded unflagged non-ASCII names that were valid UTF-8.
 fn units<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
-    names: Option<NameEncoding>,
-) -> Result<(Vec<Unit>, Option<NameEncoding>)> {
+    names: NameMode,
+    rename_rule: crate::renames::RenameRule<'_>,
+) -> Result<(Vec<Unit>, Option<NameEncoding>, bool)> {
     // The extended timestamp field (written by Info-ZIP zip) and the NTFS
     // field (written by 7-Zip and Windows tools) hold the modification time
     // in UTC; the DOS time beside them has no zone. An entry already
@@ -219,7 +257,7 @@ fn units<R: Read + Seek>(
                 f.extra_data_fields().find_map(|field| match field {
                     ExtraField::ExtendedTimestamp(t) => t
                         .mod_time()
-                        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into())),
+                        .and_then(|secs| fsutil::zip_extended_time(secs, f.last_modified())),
                     ExtraField::Ntfs(ntfs) => fsutil::from_filetime(ntfs.mtime()),
                     _ => None,
                 })
@@ -230,24 +268,38 @@ fn units<R: Read + Seek>(
     let meta = zip.metadata();
     // Names the archive does not say the encoding of; see `names`. A name
     // with a matching Unicode Path field arrives here as UTF-8 and flagged.
+    let (override_enc, explicit) = match names {
+        NameMode::Auto => (None, false),
+        NameMode::Detected(e) => (Some(e), false),
+        NameMode::Explicit(e) => (Some(e), e != NameEncoding::Utf8),
+    };
+    let mut explicit_valid_utf8 = false;
     let legacy: Vec<Option<Vec<u8>>> = (0..meta.len())
         .map(|index| {
             let e = meta.entry(index).ok()?;
             let flagged = e.flags().as_u16() & UTF8_FLAG != 0;
             let raw = e.name_raw();
-            (!flagged && std::str::from_utf8(raw).is_err()).then(|| raw.to_vec())
+            if flagged {
+                return None;
+            }
+            if std::str::from_utf8(raw).is_err() {
+                return Some(raw.to_vec());
+            }
+            if explicit && !raw.is_ascii() {
+                explicit_valid_utf8 = true;
+                return Some(raw.to_vec());
+            }
+            None
         })
         .collect();
     let found: Vec<&[u8]> = legacy.iter().flatten().map(Vec::as_slice).collect();
-    let chosen = (!found.is_empty()).then(|| names.unwrap_or_else(|| super::names::detect(&found)));
-    let decoder = chosen.and_then(NameEncoding::decoder);
+    let chosen =
+        (!found.is_empty()).then(|| override_enc.unwrap_or_else(|| super::names::detect(&found)));
 
     let mut units = Vec::with_capacity(meta.len());
     for (index, raw) in legacy.iter().enumerate() {
         let e = meta.entry(index)?;
-        let decoded = decoder
-            .zip(raw.as_deref())
-            .map(|(d, raw)| d.decode_without_bom_handling(raw).0.into_owned());
+        let decoded = chosen.zip(raw.as_deref()).map(|(enc, raw)| enc.decode(raw));
         let name = match &decoded {
             Some(name) => name.clone(),
             None => e.name().map(|n| n.into_owned()).unwrap_or_default(),
@@ -307,25 +359,25 @@ fn units<R: Read + Seek>(
         // A name decoded here gets HatchZip's own rules only, the crate's
         // knowing nothing of it.
         let enclosed = match &decoded {
-            Some(name) => own_rules(name),
-            None => e.enclosed_name().or_else(|| drive_like_inside(&name)),
+            Some(name) => own_rules(name, rename_rule),
+            None => e
+                .enclosed_name()
+                .or_else(|| drive_like_inside_with(&name, rename_rule)),
         };
         let path = enclosed
             .filter(|p| is_dir || !p.as_os_str().is_empty())
             .ok_or_else(|| {
-                let why = safe_path(&name).and_then(|p| {
-                    p.iter().find_map(|part| {
-                        crate::platform::name_problem(&part.to_string_lossy())
-                    })
-                });
-                anyhow::Error::new(super::NameRefused(match why {
-                    Some(why) => anyhow!(
-                        "'{name}' cannot be created at this location: {why}. The archive was not modified"
-                    ),
-                    None => anyhow!(
-                        "'{name}' would be written outside the destination folder; extraction refused"
-                    ),
-                }, chosen))
+                let candidate = match &decoded {
+                    Some(name) => safe_path(name),
+                    None => zip_safe_path(&name, true),
+                };
+                let err = zip_name_refusal_with(
+                    &name,
+                    candidate.as_deref(),
+                    rename_rule,
+                    crate::platform::name_problem,
+                );
+                anyhow::Error::new(super::NameRefused(err, chosen))
             })?;
         let kind = if is_dir {
             Kind::Dir
@@ -351,7 +403,7 @@ fn units<R: Read + Seek>(
             encrypted: e.encrypted(),
         });
     }
-    Ok((units, chosen))
+    Ok((units, chosen, explicit_valid_utf8))
 }
 
 /// The language encoding flag, general purpose bit 11: the name is UTF-8.
@@ -360,11 +412,9 @@ const UTF8_FLAG: u16 = 1 << 11;
 /// [`drive_like_inside`]'s rules, for a name the crate never saw: relative
 /// once leading slashes are dropped, free of `..` and drives, and creatable
 /// on this system, under its own name or the one it is given there.
-fn own_rules(name: &str) -> Option<PathBuf> {
+fn own_rules(name: &str, rule: crate::renames::RenameRule<'_>) -> Option<PathBuf> {
     let path = safe_path(name)?;
-    path.iter()
-        .all(|part| crate::renames::takes(&part.to_string_lossy()))
-        .then_some(path)
+    rule.accepts(&path).then_some(path)
 }
 
 /// zip 9.5 reads every name with Windows rules on every system, so a later
@@ -374,8 +424,31 @@ fn own_rules(name: &str) -> Option<PathBuf> {
 /// find it relative, free of `..`, and creatable on this system. A name that
 /// starts at a root or a drive gets no second chance: zip already strips
 /// those when they are harmless, so reaching here means it found more wrong.
+#[cfg(test)]
 fn drive_like_inside(name: &str) -> Option<PathBuf> {
-    let first = name.split(['/', '\\']).next().unwrap_or_default();
+    drive_like_inside_with(name, crate::renames::RenameRule::Default)
+}
+
+fn drive_like_inside_with(name: &str, rule: crate::renames::RenameRule<'_>) -> Option<PathBuf> {
+    // Under Trailing and Recorded, accept a single leading `/` just as
+    // `e.enclosed_name()` does on Unix (while still rejecting `//` UNC
+    // prefixes, backslashes, drive prefixes and `..`), so `/Takeout/dir /a`
+    // behaves identically across Windows and Unix.
+    let allow_leading_slash = !matches!(rule, crate::renames::RenameRule::Default);
+    let path = zip_safe_path(name, allow_leading_slash)?;
+    rule.accepts(&path).then_some(path)
+}
+
+/// Parses `name` as a relative path for [`drive_like_inside_with`] and its
+/// error reporting: rejects UNC prefixes, drive prefixes, leading backslashes
+/// and traversal, and optionally strips a single leading `/` (not `//`).
+fn zip_safe_path(name: &str, allow_leading_slash: bool) -> Option<PathBuf> {
+    let stripped = if allow_leading_slash && name.starts_with('/') && !name.starts_with("//") {
+        &name[1..]
+    } else {
+        name
+    };
+    let first = stripped.split(['/', '\\']).next().unwrap_or_default();
     let drive = first
         .as_bytes()
         .first()
@@ -384,13 +457,167 @@ fn drive_like_inside(name: &str) -> Option<PathBuf> {
     if first.is_empty() || drive {
         return None;
     }
-    // On Windows the `c:` component already fails here: pushing it replaces
-    // the path with a drive, which `safe_path` refuses, and `name_problem`
-    // refuses any `:` as well.
-    let path = safe_path(name)?;
-    path.iter()
-        .all(|part| crate::renames::takes(&part.to_string_lossy()))
-        .then_some(path)
+    safe_path(stripped)
+}
+
+fn zip_name_refusal_with(
+    name: &str,
+    candidate: Option<&std::path::Path>,
+    rule: crate::renames::RenameRule<'_>,
+    problem: impl Fn(&str) -> Option<&'static str>,
+) -> anyhow::Error {
+    match candidate.and_then(|p| crate::renames::path_problem_with(p, rule, problem)) {
+        Some((why, true)) => super::TrailingName(anyhow!(
+            "'{name}' cannot be created at this location: {why}. The archive was not modified"
+        ))
+        .into(),
+        Some((why, false)) => anyhow!(
+            "'{name}' cannot be created at this location: {why}. The archive was not modified"
+        ),
+        None => {
+            anyhow!("'{name}' would be written outside the destination folder; extraction refused")
+        }
+    }
+}
+
+impl Zip {
+    /// What every byte of the archive is, for `cleanup`: the entries as
+    /// their local headers place them, the central directory, and the end
+    /// records after it. `None` when a header holds a field that could be
+    /// anything.
+    fn account(&self, units: &[Unit]) -> Result<Option<Accounted>> {
+        // Safety: as for workers.
+        let zip = unsafe {
+            ZipArchive::unsafe_new_with_metadata(self.storage.reader(None), self.meta.clone())
+        };
+        let len = self.storage.original_len();
+        let mut r = self.storage.reader(None);
+        let mut spans = Vec::with_capacity(units.len() * 2);
+        // The marker of a split ZIP, or of one that needed no split.
+        if units.iter().map(|u| u.start).min() == Some(4)
+            && matches!(&read_at(&mut r, 0, 4)?[..], b"PK\x07\x08" | b"PK00")
+        {
+            spans.push(0..4);
+        }
+        for u in units {
+            let e = self.meta.entry(u.key)?;
+            let fixed = read_at(&mut r, u.start, 30)?;
+            let field = |at| u16_at(&fixed, at).map_or(0, usize::from);
+            let (name, extra) = (field(26), field(28));
+            let fields = read_at(&mut r, u.start + 30 + name as u64, extra)?;
+            if u32_at(&fixed, 0) != Some(LOCAL) || !known_fields(&fields, name) {
+                return Ok(None);
+            }
+            let data = u.start + 30 + (name + extra) as u64;
+            let end = data + e.compressed_size();
+            spans.push(u.start..data);
+            // A folder has no data. Some writers deflate it all the same,
+            // to the two bytes of an empty stream.
+            let folder = u.items[0].kind == Kind::Dir;
+            if !folder || (e.size() == 0 && e.compressed_size() <= 2) {
+                spans.push(data..end);
+            }
+            if field(6) & 1 << 3 != 0 {
+                let after = read_at(&mut r, end, len.saturating_sub(end).min(24) as usize)?;
+                let n = descriptor_len(&after, e.crc32(), e.compressed_size(), e.size());
+                spans.push(end..end + n);
+            }
+        }
+        let start = zip.central_directory_start();
+        let mut at = start;
+        for _ in 0..zip.len() {
+            let fixed = read_at(&mut r, at, 46)?;
+            let field = |at| u16_at(&fixed, at).map_or(0, usize::from);
+            let (name, extra, comment) = (field(28), field(30), field(32));
+            let fields = read_at(&mut r, at + 46 + name as u64, extra)?;
+            if u32_at(&fixed, 0) != Some(CDFH) || !known_fields(&fields, name) {
+                return Ok(None);
+            }
+            at += 46 + (name + extra + comment) as u64;
+        }
+        let t = read_at(
+            &mut r,
+            at,
+            len.saturating_sub(at).min(56 + 20 + 22) as usize,
+        )?;
+        let mut p = 0;
+        // 44 is the size of the record's fixed part, after this field.
+        if u32_at(&t, p) == Some(ZIP64_EOCD) && u64_at(&t, p + 4) == Some(44) {
+            p += 56;
+        }
+        if u32_at(&t, p) == Some(ZIP64_LOCATOR) {
+            p += 20;
+        }
+        if u32_at(&t, p) == Some(EOCD) {
+            p += 22 + u16_at(&t, p + 20).map_or(0, usize::from);
+        }
+        spans.push(start..at + p as u64);
+        Ok(Some(Accounted {
+            spans,
+            attributes: false,
+        }))
+    }
+}
+
+/// How long the data descriptor `after` an entry's data is, with or without
+/// its signature and with 8 or 4 bytes for each size. 0 when what is there
+/// does not say what the index says of the entry.
+fn descriptor_len(after: &[u8], crc: u32, packed: u64, size: u64) -> u64 {
+    for sig in [4, 0] {
+        if sig == 4 && u32_at(after, 0) != Some(DESCRIPTOR) {
+            continue;
+        }
+        if u32_at(after, sig) != Some(crc) {
+            continue;
+        }
+        let at = sig + 4;
+        if (u64_at(after, at), u64_at(after, at + 8)) == (Some(packed), Some(size)) {
+            return at as u64 + 16;
+        }
+        let four = |at| u32_at(after, at).map(u64::from);
+        if (four(at), four(at + 4)) == (Some(packed), Some(size)) {
+            return at as u64 + 8;
+        }
+    }
+    0
+}
+
+/// Whether every extra field in `extra` is one that says nothing `cleanup`
+/// compares: sizes, times, owners, permissions, a name in Unicode, and
+/// alignment padding of zeros. Each has to be of a length it can have; `name`
+/// is that of the entry's name.
+fn known_fields(mut extra: &[u8], name: usize) -> bool {
+    while let (Some(id), Some(len)) = (u16_at(extra, 0), u16_at(extra, 2)) {
+        let Some(data) = extra.get(4..4 + usize::from(len)) else {
+            return false;
+        };
+        let n = data.len();
+        let known = match id {
+            0x0001 => n <= 28,           // ZIP64 sizes
+            0x000a => n == 32,           // NTFS times
+            0x5455 => n <= 13,           // times
+            0x000d | 0x5855 => n <= 12,  // Unix times and owners
+            0x7855 => n <= 4,            // Unix owners
+            0x7875 => n <= 19,           // the same, each with its length
+            0x9901 => n == 7,            // AES
+            0x7075 => n <= 5 + 4 * name, // the name in Unicode
+            0x6375 => true,              // the comment in Unicode
+            0xcafe => n == 0,            // marks a .jar
+            // NTFS permissions: how long they are, which is all the index
+            // holds, then 7 bytes and at most that many.
+            0x4453 => {
+                n == 4 || u32_at(data, 0).is_some_and(|s| s <= 1 << 16 && n <= 11 + s as usize)
+            }
+            // Android's alignment, a size and zeros.
+            0xd935 => data.iter().skip(2).all(|&b| b == 0),
+            _ => false,
+        };
+        if !known && data.iter().any(|&b| b != 0) {
+            return false;
+        }
+        extra = &extra[4 + data.len()..];
+    }
+    extra.iter().all(|&b| b == 0)
 }
 
 impl Format for Zip {
@@ -402,8 +629,23 @@ impl Format for Zip {
         self.duplicate.clone()
     }
 
+    fn accounted(&self, units: &[Unit]) -> Result<Option<Accounted>> {
+        if self.refusal.is_some() {
+            return Ok(None);
+        }
+        self.account(units)
+    }
+
     fn name_encoding(&self) -> Option<NameEncoding> {
         self.names
+    }
+
+    fn names_explicit(&self) -> bool {
+        self.names_explicit
+    }
+
+    fn names_auto(&self) -> bool {
+        self.names_auto
     }
 
     fn worker(&self, _threads: u32) -> Result<Box<dyn Worker + '_>> {
@@ -416,7 +658,11 @@ impl Format for Zip {
         if let (Some(passwords), Some(&known)) = (&mut passwords, self.known.get()) {
             passwords.swap(0, known);
         }
-        Ok(Box::new(ZipWorker { zip, passwords }))
+        Ok(Box::new(ZipWorker {
+            source: self,
+            zip,
+            passwords,
+        }))
     }
 
     fn settle_password(&self, unit: &Unit, limit: u64) {
@@ -430,6 +676,15 @@ impl Format for Zip {
         if let Some(right) = right_password(&mut zip, unit.key, passwords, unit.size() <= limit) {
             let _ = self.known.set(right);
         }
+    }
+
+    /// A stored entry is only decrypted: ZipCrypto lets about one wrong
+    /// password in 256 through its check byte, AES one in 65,536 through its
+    /// verifier, and nothing after that tells until the entry's end.
+    fn sample_proves(&self, unit: &Unit) -> bool {
+        self.meta
+            .entry(unit.key)
+            .is_ok_and(|e| e.compression() != CompressionMethod::Stored)
     }
 
     /// Stored and deflated data fail to decode only when damaged. The other
@@ -485,24 +740,110 @@ impl Format for Zip {
 /// The bytes a ZIP password may have been encrypted with, UTF-8 first. The
 /// format never said which encoding to use: 7-Zip decrypts with the ANSI
 /// code page on Windows, so `密码` is GBK on Chinese Windows, while others
-/// use UTF-8.
+/// use UTF-8. This system's ANSI code page comes second, then the other
+/// Windows ANSI code pages, for an archive made on a Windows computer with
+/// another one: a pack begun there and resumed here, or 7-Zip's work.
+/// Those come last, so they are only reached when neither of the first two
+/// opens the entry, and none of them is tried for a password in ASCII,
+/// which every one of them writes the same.
 pub fn zip_password_bytes(password: &str) -> Vec<Vec<u8>> {
     let mut out = vec![password.as_bytes().to_vec()];
     out.extend(crate::platform::ansi_bytes(password));
+    if password.is_ascii() {
+        return out;
+    }
+    for page in WINDOWS_ANSI_PAGES {
+        let (bytes, _, unmappable) = page.encode(password);
+        if !unmappable && !out.iter().any(|o| *o == *bytes) {
+            out.push(bytes.into_owned());
+        }
+    }
     out
 }
 
-struct ZipWorker {
+/// The ANSI code pages Windows has, by the encoders `encoding_rs` has for
+/// them: Western, Central and Eastern European, Greek, Turkish, Hebrew,
+/// Arabic, Baltic, Vietnamese, Thai, Japanese, Simplified and Traditional
+/// Chinese, and Korean.
+const WINDOWS_ANSI_PAGES: [&encoding_rs::Encoding; 14] = [
+    encoding_rs::WINDOWS_1252,
+    encoding_rs::WINDOWS_1250,
+    encoding_rs::WINDOWS_1251,
+    encoding_rs::WINDOWS_1253,
+    encoding_rs::WINDOWS_1254,
+    encoding_rs::WINDOWS_1255,
+    encoding_rs::WINDOWS_1256,
+    encoding_rs::WINDOWS_1257,
+    encoding_rs::WINDOWS_1258,
+    encoding_rs::WINDOWS_874,
+    encoding_rs::SHIFT_JIS,
+    encoding_rs::GBK,
+    encoding_rs::BIG5,
+    encoding_rs::EUC_KR,
+];
+
+struct ZipWorker<'a> {
+    source: &'a Zip,
     zip: ZipArchive<Reader>,
     /// What the password may be in bytes, the one known to be right first.
     passwords: Option<Vec<Vec<u8>>>,
 }
 
-impl Worker for ZipWorker {
+/// Limit read-ahead below the buffer. Even a discarded read beyond the
+/// entry would count towards progress and could consume a neighbour's fault.
+struct EntryReader<R> {
+    inner: R,
+    end: u64,
+}
+
+impl<R: Read + Seek> Read for EntryReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.end.saturating_sub(self.inner.stream_position()?);
+        let n = left.min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.inner.read(&mut buf[..n])
+    }
+}
+
+impl<R: Seek> Seek for EntryReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl Worker for ZipWorker<'_> {
     fn extract(&mut self, unit: &Unit, sink: &mut dyn Sink) -> Result<()> {
         // The zip crate checks the CRC as the stream ends, so corruption
         // surfaces as a read error inside the sink.
         if !unit.encrypted {
+            // Stored entries already read directly into the sink's buffer.
+            // A seek past a short entry would discard most read-ahead.
+            let entry = self.source.meta.entry(unit.key)?;
+            if entry.compressed_size() >= 512 * 1024
+                && entry.compression() != CompressionMethod::Stored
+            {
+                // Locate the payload using the unbuffered reader first.
+                let end = self
+                    .zip
+                    .by_index_raw(unit.key)?
+                    .data_start()
+                    .and_then(|start| start.checked_add(entry.compressed_size()))
+                    .context("cannot locate the end of the ZIP entry")?;
+                let reader = EntryReader {
+                    inner: self.source.storage.reader(None),
+                    end,
+                };
+                let reader = BufReader::with_capacity(256 * 1024, reader);
+                // Safety: the same storage and metadata as the worker's
+                // direct reader. Only this entry is opened through it.
+                let mut zip = unsafe {
+                    ZipArchive::unsafe_new_with_metadata(reader, self.source.meta.clone())
+                };
+                let mut data = zip.by_index(unit.key)?;
+                return sink.item(&unit.items[0], &mut data);
+            }
             let mut data = self.zip.by_index(unit.key)?;
             return sink.item(&unit.items[0], &mut data);
         }
@@ -554,22 +895,24 @@ fn right_password<R: Read + Seek>(
 /// on another disk than the first: a ZIP that is one file has only that
 /// one, and a split ZIP's records reach the crate rewritten to it (see
 /// [`open_split`]).
-fn check_records(reader: Reader, dir_start: u64) -> Result<Option<String>> {
+fn check_records(reader: Reader, dir_start: u64) -> Result<(Option<String>, usize)> {
     let mut r = BufReader::with_capacity(1 << 20, reader);
     r.seek(SeekFrom::Start(dir_start))?;
     let mut seen = std::collections::HashSet::new();
     let mut duplicate = None;
+    let mut count = 0usize;
     let mut fixed = [0u8; 46];
     loop {
         // The records end where the end records begin, or with the file.
         match r.read_exact(&mut fixed) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(duplicate),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e).context("reading the ZIP central directory"),
         }
         if u32_at(&fixed, 0) != Some(CDFH) {
-            return Ok(duplicate);
+            break;
         }
+        count += 1;
         let len = |at| u16_at(&fixed, at).map_or(0, usize::from);
         let mut name = vec![0; len(28)];
         r.read_exact(&mut name)
@@ -605,6 +948,7 @@ fn check_records(reader: Reader, dir_start: u64) -> Result<Option<String>> {
             );
         }
     }
+    Ok((duplicate, count))
 }
 
 /// The end records of a ZIP that is one file must say so. The last segment
@@ -1508,11 +1852,12 @@ fn check_local_headers(storage: &Storage, index: &SplitIndex) -> Result<()> {
 /// were one file; decoding, the CRC checks and streaming stay the crate's
 /// and the engine's, exactly as for a ZIP. `saved` is the tail a resumed
 /// run saved, the index as stored, which is rewritten the same way.
-pub fn open_split(
+pub(crate) fn open_split(
     storage: &Arc<Storage>,
     saved: Option<Arc<Tail>>,
     password: Option<&str>,
-    names: Option<NameEncoding>,
+    names: NameMode,
+    rename_rule: crate::renames::RenameRule<'_>,
 ) -> Result<Opened> {
     let parts = storage.parts();
     if let Some(p) = parts.iter().find(|p| p.len == 0) {
@@ -1582,12 +1927,12 @@ pub fn open_split(
     let (tail_start, duplicate) = match &saved {
         Some(t) => (t.start, None),
         None => {
-            let (end, duplicate) = fresh_checks(&mut zip, storage.reader(Some(tail.clone())))?;
+            let (end, refusals) = fresh_checks(&mut zip, storage.reader(Some(tail.clone())))?;
             if end > index.cd_start {
                 return Err(damaged("an entry's data runs into the central directory"));
             }
             check_local_headers(storage, &index)?;
-            (end, duplicate)
+            (end, refusals.duplicate)
         }
     };
     // What the crate reads must be the index checked above.
@@ -1606,7 +1951,16 @@ pub fn open_split(
         duplicate,
         ..Default::default()
     };
-    listing(SPLIT, storage, zip, tail_start, password, refusals, names)
+    listing(
+        SPLIT,
+        storage,
+        zip,
+        tail_start,
+        password,
+        refusals,
+        names,
+        rename_rule,
+    )
 }
 
 /// [`rebuild_index`] for a native split ZIP. The records of the entries
@@ -1705,6 +2059,147 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trailing_rename_rule_accepts_trailing_spaces_and_dots_and_refuses_traversal() {
+        use crate::renames::{RenameRule, Renames};
+
+        let takeout = "Takeout/Google Fotos/videos grandes /C0319.MP4.supplemental-metadata.json";
+        let expected: PathBuf = [
+            "Takeout",
+            "Google Fotos",
+            "videos grandes ",
+            "C0319.MP4.supplemental-metadata.json",
+        ]
+        .iter()
+        .collect();
+        assert_eq!(
+            drive_like_inside_with(takeout, RenameRule::Trailing),
+            Some(expected.clone())
+        );
+
+        let recorded = Renames::recorded(&[(
+            PathBuf::from("Takeout/Google Fotos/videos grandes "),
+            "videos grandes_".to_string(),
+        )])
+        .unwrap();
+        let recorded_rule = RenameRule::Recorded {
+            renames: &recorded,
+            trailing: true,
+        };
+        assert_eq!(
+            drive_like_inside_with(takeout, recorded_rule),
+            Some(expected.clone())
+        );
+
+        // Leading single `/` is accepted consistently with `enclosed_name()`
+        // under Trailing and Recorded, while still refused under Default.
+        let leading = "/Takeout/Google Fotos/videos grandes /C0319.MP4.supplemental-metadata.json";
+        assert_eq!(drive_like_inside(leading), None);
+        assert_eq!(
+            drive_like_inside_with(leading, RenameRule::Trailing),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            drive_like_inside_with(leading, recorded_rule),
+            Some(expected)
+        );
+
+        // Traversal, UNC prefixes, leading backslashes and drives stay refused
+        // even with Trailing and Recorded.
+        for bad in [
+            "../videos grandes /x.json",
+            "Takeout/../videos grandes /x.json",
+            "/../videos grandes /x.json",
+            "/Takeout/../videos grandes /x.json",
+            "/C:/videos grandes /x.json",
+            "//server/share/videos grandes /x.json",
+            "\\\\server\\share\\videos grandes \\x.json",
+            "\\videos grandes \\x.json",
+            "C:/videos grandes /x.json",
+            "C:\\videos grandes \\x.json",
+            "a/b\0 /x.json",
+            "/",
+        ] {
+            assert_eq!(
+                drive_like_inside_with(bad, RenameRule::Trailing),
+                None,
+                "Trailing: {bad:?}"
+            );
+            assert_eq!(
+                drive_like_inside_with(bad, recorded_rule),
+                None,
+                "Recorded: {bad:?}"
+            );
+        }
+
+        // Error messages under Windows rules stay UI-neutral (no CLI flag
+        // text in core errors), report the actual unfixable component on
+        // multi-problem paths, and set `TrailingName` only when Default is
+        // active and trailing rename fixes every component.
+        let win = crate::platform::windows_name_problem;
+        let refusal = |name: &str, rule: RenameRule<'_>| {
+            let candidate = zip_safe_path(name, true);
+            let err = zip_name_refusal_with(name, candidate.as_deref(), rule, win);
+            let refused = crate::archive::NameRefused(err, None);
+            let hint = refused.trailing_hint();
+            let msg = refused.to_string();
+            assert!(!msg.contains("--rename-trailing"), "{msg}");
+            (msg, hint)
+        };
+
+        let (msg, hint) = refusal(takeout, RenameRule::Default);
+        assert!(
+            msg.contains("Windows removes a trailing dot or space from names") && hint,
+            "{msg} (hint={hint})"
+        );
+
+        let (msg, hint) = refusal(leading, RenameRule::Default);
+        assert!(
+            msg.contains("Windows removes a trailing dot or space from names") && hint,
+            "{msg} (hint={hint})"
+        );
+
+        // Use `a|b` rather than `a:b`: on Windows `PathBuf::push("a:b")`
+        // parses `a:` as a drive prefix, so `safe_path` refuses it as unsafe
+        // before `windows_name_problem` runs.
+        let multi = "videos grandes /a|b";
+        let (msg_default, hint_default) = refusal(multi, RenameRule::Default);
+        assert!(
+            msg_default.contains("Windows removes a trailing dot or space from names")
+                && !hint_default,
+            "{msg_default} (hint={hint_default})"
+        );
+        let (msg_trailing, hint_trailing) = refusal(multi, RenameRule::Trailing);
+        assert!(
+            msg_trailing.contains("character that Windows does not allow") && !hint_trailing,
+            "{msg_trailing} (hint={hint_trailing})"
+        );
+        let recorded_multi = Renames::recorded(&[(
+            PathBuf::from("videos grandes "),
+            "videos grandes_".to_string(),
+        )])
+        .unwrap();
+        let (msg_recorded, hint_recorded) = refusal(
+            multi,
+            RenameRule::Recorded {
+                renames: &recorded_multi,
+                trailing: true,
+            },
+        );
+        assert!(
+            msg_recorded.contains("character that Windows does not allow") && !hint_recorded,
+            "{msg_recorded} (hint={hint_recorded})"
+        );
+
+        // UNC paths never get a misleading trailing-rename hint.
+        let (msg_unc, hint_unc) =
+            refusal("//server/share/videos grandes /a.txt", RenameRule::Default);
+        assert!(
+            msg_unc.contains("outside the destination folder") && !hint_unc,
+            "{msg_unc} (hint={hint_unc})"
+        );
+    }
+
     struct CountingReader<R> {
         inner: R,
         read: Arc<AtomicUsize>,
@@ -1778,7 +2273,16 @@ mod tests {
         let storage = Arc::new(Storage::open(&path, false).unwrap());
         let zip = open_archive(|| storage.reader(None)).unwrap();
         let meta = zip.metadata();
-        let unit = open(&storage, None, None, None).unwrap().units.remove(0);
+        let unit = open(
+            &storage,
+            None,
+            None,
+            NameMode::Auto,
+            crate::renames::RenameRule::Default,
+        )
+        .unwrap()
+        .units
+        .remove(0);
         let format = Zip {
             storage,
             meta,
@@ -1787,6 +2291,8 @@ mod tests {
             refusal: None,
             duplicate: None,
             names: None,
+            names_explicit: false,
+            names_auto: false,
         };
         (tmp, format, unit)
     }
@@ -1864,11 +2370,14 @@ mod tests {
     /// Through the engine's own password check, with the real code page.
     #[test]
     fn checking_the_password_settles_the_encoding() {
-        let password = "caf\u{e9}";
+        let password = &run_time("caf\u{e9}");
+        // UTF-8 and the Western European form, each a password some tool
+        // encrypts with; the list has the other code pages after them.
         let candidates = zip_password_bytes(password);
-        // On a UTF-8 code page there is only one encoding.
-        let [_, ansi] = &candidates[..] else { return };
-        let zip = zipcrypto_zip_where(ansi, |z| candidates.iter().all(|c| opens(z, c)));
+        let ansi: Vec<u8> = password.chars().map(|c| c as u8).collect();
+        assert!(candidates.contains(&ansi), "no Western European form");
+        let pair = [candidates[0].clone(), ansi.clone()];
+        let zip = zipcrypto_zip_where(&ansi, |z| pair.iter().all(|c| opens(z, c)));
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("locked.zip");
         std::fs::write(&path, zip).unwrap();
@@ -1877,6 +2386,82 @@ mod tests {
         let job = open().unwrap();
         job.check_password().unwrap();
         job.verify(&|_| {}).unwrap();
+    }
+
+    /// UTF-8 first, then this system's ANSI code page, then every other
+    /// Windows one that can write the password, each form once; a password
+    /// in ASCII has one form.
+    #[test]
+    fn a_password_has_a_form_for_each_windows_code_page_that_writes_it() {
+        // Made when the test runs, so no password is written in the source;
+        // the random part is ASCII, which every code page writes as is.
+        let tail = {
+            use std::hash::{BuildHasher, Hasher};
+            let n = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            format!("{n:016x}")
+        };
+        let with = |text: &str| format!("{text}{tail}");
+        // The text as one byte a character, each below 256.
+        let single = |text: &str| -> Vec<u8> {
+            with(text)
+                .chars()
+                .map(|c| u8::try_from(u32::from(c)).unwrap())
+                .collect()
+        };
+
+        let plain = with("plain");
+        assert_eq!(zip_password_bytes(&plain), vec![plain.into_bytes()]);
+        let western = with("caf\u{e9}");
+        let forms = zip_password_bytes(&western);
+        assert_eq!(forms[0], western.as_bytes(), "UTF-8 is not first");
+        // Western European, which most code pages write the same.
+        assert!(
+            forms.contains(&single("caf\u{e9}")),
+            "no Western European form"
+        );
+        // Central European writes \u{151}, at 0xf5, where Western European
+        // has no form of it.
+        let central = with("k\u{151}");
+        let mut in_1250 = with("k").into_bytes();
+        in_1250.insert(1, 0xf5);
+        let forms = zip_password_bytes(&central);
+        assert!(forms.contains(&in_1250), "no Central European form");
+        for (i, f) in forms.iter().enumerate() {
+            assert!(!forms[..i].contains(f), "form {i} is listed twice");
+        }
+    }
+
+    /// A wrong password whose form in some code page passes ZipCrypto's
+    /// one-byte check, as one in 256 does, decrypts to noise that fails its
+    /// checksum. The password check says "wrong password" for that, not
+    /// damage.
+    #[test]
+    fn a_wrong_password_that_passes_the_check_byte_is_still_wrong() {
+        let wrong = &run_time("k\u{151}d");
+        let right = run_time("right");
+        let forms = zip_password_bytes(wrong);
+        // UTF-8, then a code page form: Central European at least.
+        assert!(forms.len() >= 2, "only {} forms", forms.len());
+        let extra = forms[forms.len() - 1].clone();
+        let zip = zipcrypto_zip_where(right.as_bytes(), |z| opens(z, &extra));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("locked.zip");
+        std::fs::write(&path, zip).unwrap();
+        let job = crate::engine::Job::open(&path, false, Some(wrong), Arc::default()).unwrap();
+        let err = job.check_password().unwrap_err();
+        assert!(err.is::<WrongPassword>(), "{err:#}");
+    }
+
+    /// `text` with a random ASCII tail added when the test runs, so the
+    /// passwords the tests use are not written in the source.
+    fn run_time(text: &str) -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let n = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        format!("{text}{n:016x}")
     }
 
     #[test]
@@ -1888,6 +2473,26 @@ mod tests {
         assert_eq!(format.known.get(), None);
         let err = contents(&format, &unit).unwrap_err();
         assert!(err.is::<WrongPassword>(), "{err:#}");
+    }
+
+    #[test]
+    fn buffered_fills_stop_before_the_next_entry() {
+        let mut r = BufReader::with_capacity(
+            256 * 1024,
+            EntryReader {
+                inner: Cursor::new(b"headerpayloadnext"),
+                end: 13,
+            },
+        );
+        r.seek(SeekFrom::Start(6)).unwrap();
+        let mut byte = [0];
+        r.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'p']);
+        assert_eq!(r.get_ref().inner.position(), 13);
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"ayload");
+        assert_eq!(r.get_ref().inner.position(), 13);
     }
 
     #[test]
@@ -2224,7 +2829,14 @@ mod tests {
         let path = dir.path().join("outer.zip");
         std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
         let storage = Arc::new(Storage::open(&path, false).unwrap());
-        let opened = open(&storage, None, None, None).unwrap();
+        let opened = open(
+            &storage,
+            None,
+            None,
+            NameMode::Auto,
+            crate::renames::RenameRule::Default,
+        )
+        .unwrap();
         assert_eq!(opened.units.len(), parts.len());
     }
 
@@ -2453,10 +3065,16 @@ mod tests {
         let path = tmp.path().join("a.zip");
         std::fs::write(&path, bytes).unwrap();
         let storage = Arc::new(Storage::open(&path, false).unwrap());
-        open(&storage, None, None, None)
-            .unwrap()
-            .format
-            .refuses_in_place()
+        open(
+            &storage,
+            None,
+            None,
+            NameMode::Auto,
+            crate::renames::RenameRule::Default,
+        )
+        .unwrap()
+        .format
+        .refuses_in_place()
     }
 
     /// An end record naming no entries whose empty central directory sits
@@ -2682,5 +3300,317 @@ mod tests {
         t[0..4].copy_from_slice(&ZIP64_EOCD.to_le_bytes());
         t[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(zip64_end_in(&t, 60), None);
+    }
+
+    #[test]
+    fn explicit_name_encoding_decodes_unflagged_gbk_that_looks_like_utf8() {
+        // GBK bytes for "目录/a.txt" are also valid UTF-8 ("Ŀ¼/a.txt").
+        let raw_name = b"\xC4\xBF\xC2\xBC/a.txt";
+        assert_eq!(std::str::from_utf8(raw_name).unwrap(), "Ŀ¼/a.txt");
+
+        let mut buf = Vec::new();
+        let lfh_off = 0u32;
+        buf.extend_from_slice(&LOCAL.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        buf.extend_from_slice(&0u16.to_le_bytes()); // flags (no UTF-8 bit)
+        buf.extend_from_slice(&0u16.to_le_bytes()); // stored
+        buf.extend_from_slice(&[0u8; 4]); // time + date
+        buf.extend_from_slice(&crc32fast::hash(b"hi").to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(raw_name);
+        buf.extend_from_slice(b"hi");
+
+        let cd_off = buf.len() as u32;
+        buf.extend_from_slice(&CDFH.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.extend_from_slice(&crc32fast::hash(b"hi").to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 12]);
+        buf.extend_from_slice(&lfh_off.to_le_bytes());
+        buf.extend_from_slice(raw_name);
+
+        let cd_size = buf.len() as u32 - cd_off;
+        buf.extend_from_slice(&EOCD.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut zip = ZipArchive::new(std::io::Cursor::new(buf)).unwrap();
+        let (auto_units, auto_enc, auto_exp) = units(
+            &mut zip,
+            NameMode::Auto,
+            crate::renames::RenameRule::Default,
+        )
+        .unwrap();
+        assert_eq!(auto_enc, None);
+        assert!(!auto_exp);
+        assert_eq!(auto_units[0].items[0].path, PathBuf::from("Ŀ¼/a.txt"));
+
+        // Resuming an auto-detected GBK run must keep valid-UTF-8 unflagged names as UTF-8.
+        let (det_units, det_enc, det_exp) = units(
+            &mut zip,
+            NameMode::Detected(NameEncoding::Gbk),
+            crate::renames::RenameRule::Default,
+        )
+        .unwrap();
+        assert_eq!(det_enc, None);
+        assert!(!det_exp);
+        assert_eq!(det_units[0].items[0].path, PathBuf::from("Ŀ¼/a.txt"));
+
+        let (gbk_units, gbk_enc, gbk_exp) = units(
+            &mut zip,
+            NameMode::Explicit(NameEncoding::Gbk),
+            crate::renames::RenameRule::Default,
+        )
+        .unwrap();
+        assert_eq!(gbk_enc, Some(NameEncoding::Gbk));
+        assert!(gbk_exp);
+        assert_eq!(gbk_units[0].items[0].path, PathBuf::from("目录/a.txt"));
+
+        let (cp437_units, cp437_enc, cp437_exp) = units(
+            &mut zip,
+            NameMode::Explicit(NameEncoding::Cp437),
+            crate::renames::RenameRule::Default,
+        )
+        .unwrap();
+        assert_eq!(cp437_enc, Some(NameEncoding::Cp437));
+        assert!(cp437_exp);
+        assert_eq!(cp437_units[0].items[0].path, PathBuf::from("─┐┬╝/a.txt"));
+    }
+
+    /// A ZIP of stored entries whose names are given as raw bytes, none of
+    /// them flagged as UTF-8.
+    fn unflagged_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut records = Vec::new();
+        for (name, data) in entries {
+            let at = buf.len() as u32;
+            let mut fields = Vec::new();
+            fields.extend_from_slice(&0u16.to_le_bytes()); // flags (no UTF-8 bit)
+            fields.extend_from_slice(&0u16.to_le_bytes()); // stored
+            fields.extend_from_slice(&[0u8; 4]); // time + date
+            fields.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+            fields.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            fields.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            fields.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            fields.extend_from_slice(&0u16.to_le_bytes()); // extra length
+            buf.extend_from_slice(&LOCAL.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&fields);
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(data);
+            records.extend_from_slice(&CDFH.to_le_bytes());
+            records.extend_from_slice(&20u16.to_le_bytes());
+            records.extend_from_slice(&20u16.to_le_bytes());
+            records.extend_from_slice(&fields);
+            records.extend_from_slice(&[0u8; 10]); // comment, disk, attributes
+            records.extend_from_slice(&at.to_le_bytes());
+            records.extend_from_slice(name);
+        }
+        let cd_at = buf.len() as u32;
+        buf.extend_from_slice(&records);
+        buf.extend_from_slice(&EOCD.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&cd_at.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    }
+
+    /// The names left below a cut can be detected as another encoding than
+    /// the whole archive's: here GBK with both names, CP437 with the first
+    /// alone. Restore reads the restored archive as the run did, so it lists
+    /// the entries under the names they had.
+    #[test]
+    fn a_restored_archive_keeps_the_encoding_the_run_detected() {
+        let bytes = unflagged_zip(&[(b"_\xd3\xdf V", b"one"), (b"\xa3\xd0", b"two")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let open_at = |name: &str, bytes: &[u8]| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Arc::new(Storage::open(&path, false).unwrap())
+        };
+        let first = |opened: &super::super::Opened| opened.units[0].items[0].path.clone();
+
+        let whole = super::super::open(&open_at("whole.zip", &bytes), None, None, None).unwrap();
+        let detected = whole.format.name_encoding();
+        assert_eq!(detected, Some(NameEncoding::Gbk));
+        assert_eq!(first(&whole), PathBuf::from("_舆 V"));
+
+        let keep = whole.units[1].start;
+        let tail = Tail {
+            start: 0,
+            bytes: bytes.clone(),
+        };
+        let mut restored = bytes[..keep as usize].to_vec();
+        restored.extend(rebuild_index(&tail, keep).unwrap());
+        let storage = open_at("restored.zip", &restored);
+
+        let again = super::super::open(&storage, None, None, None).unwrap();
+        assert_eq!(again.format.name_encoding(), Some(NameEncoding::Cp437));
+        assert_eq!(first(&again), PathBuf::from("_╙▀ V"));
+
+        let as_run = super::super::open_as_detected(&storage, None, detected).unwrap();
+        assert_eq!(as_run.units.len(), 1);
+        assert_eq!(first(&as_run), first(&whole));
+    }
+
+    #[test]
+    fn refuses_zip_whose_central_directory_holds_more_entries_than_eocd() -> Result<()> {
+        let mut buf = Vec::new();
+        {
+            let mut w = ::zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = ::zip::write::SimpleFileOptions::default()
+                .compression_method(::zip::CompressionMethod::Stored);
+            w.start_file("a.txt", opts)?;
+            std::io::Write::write_all(&mut w, b"one")?;
+            w.start_file("b.txt", opts)?;
+            std::io::Write::write_all(&mut w, b"two")?;
+            w.finish()?;
+        }
+        // Patch the EOCD entry counts (this disk & total) from 2 down to 1.
+        let eocd = buf.len() - 22;
+        assert_eq!(u32_at(&buf, eocd), Some(EOCD));
+        buf[eocd + 8..eocd + 10].copy_from_slice(&1u16.to_le_bytes());
+        buf[eocd + 10..eocd + 12].copy_from_slice(&1u16.to_le_bytes());
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("short-count.zip");
+        std::fs::write(&path, &buf)?;
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(
+            &storage,
+            None,
+            None,
+            NameMode::Auto,
+            crate::renames::RenameRule::Default,
+        )?;
+        let why = opened
+            .format
+            .refuses_in_place()
+            .expect("undercounted EOCD must be refused in place");
+        assert!(why.contains("holds 2 entries"), "{why}");
+        assert!(why.contains("lists 1"), "{why}");
+        assert_eq!(std::fs::read(&path)?, buf);
+        Ok(())
+    }
+
+    #[test]
+    fn normal_zip_with_matching_eocd_count_is_allowed_in_place() -> Result<()> {
+        let mut buf = Vec::new();
+        {
+            let mut w = ::zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = ::zip::write::SimpleFileOptions::default()
+                .compression_method(::zip::CompressionMethod::Stored);
+            w.start_file("a.txt", opts)?;
+            std::io::Write::write_all(&mut w, b"one")?;
+            w.start_file("b.txt", opts)?;
+            std::io::Write::write_all(&mut w, b"two")?;
+            w.finish()?;
+        }
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("normal.zip");
+        std::fs::write(&path, &buf)?;
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(
+            &storage,
+            None,
+            None,
+            NameMode::Auto,
+            crate::renames::RenameRule::Default,
+        )?;
+        assert_eq!(opened.format.refuses_in_place(), None);
+        assert_eq!(opened.units.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_65538_entry_zip_with_wrapped_eocd_count() -> Result<()> {
+        let count = 65_538u32;
+        let mut local = Vec::new();
+        let mut cd = Vec::new();
+        for i in 0..count {
+            let name = format!("f{i}");
+            let nb = name.as_bytes();
+            let offset = local.len() as u32;
+            local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            local.extend_from_slice(&10u16.to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes());
+            local.extend_from_slice(&0u32.to_le_bytes());
+            local.extend_from_slice(&0u32.to_le_bytes());
+            local.extend_from_slice(&0u32.to_le_bytes());
+            local.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes());
+            local.extend_from_slice(nb);
+
+            cd.extend_from_slice(&CDFH.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&10u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_offset = local.len() as u32;
+        let cd_size = cd.len() as u32;
+        let mut buf = local;
+        buf.extend_from_slice(&cd);
+        let wrapped = (count & 0xFFFF) as u16;
+        buf.extend_from_slice(&EOCD.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&wrapped.to_le_bytes());
+        buf.extend_from_slice(&wrapped.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("wrapped.zip");
+        std::fs::write(&path, &buf)?;
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(
+            &storage,
+            None,
+            None,
+            NameMode::Auto,
+            crate::renames::RenameRule::Default,
+        )?;
+        let why = opened
+            .format
+            .refuses_in_place()
+            .expect("wrapped EOCD count must be refused in place");
+        assert!(why.contains("holds 65538 entries"), "{why}");
+        assert!(why.contains("lists 2"), "{why}");
+        assert_eq!(std::fs::read(&path)?, buf);
+        Ok(())
     }
 }

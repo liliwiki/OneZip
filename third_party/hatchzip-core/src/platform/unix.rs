@@ -6,9 +6,23 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+// `WCHAR` is `u32` on ARM Android, where the cast is a no-op, and `i32`
+// elsewhere.
 #[cfg(feature = "rar")]
+#[allow(clippy::unnecessary_cast)]
 pub(crate) fn decode_rar_path(name: &[unrar_ng_sys::WCHAR]) -> Option<String> {
     name.iter().map(|&c| char::from_u32(c as u32)).collect()
+}
+
+/// UnRAR reads a volume handed over open through its descriptor.
+pub const RAR_HELD: bool = true;
+
+/// The descriptor UnRAR takes over for a volume handed over open. UnRAR
+/// closes it.
+#[cfg(feature = "rar")]
+pub(crate) fn rar_descriptor(file: File) -> std::ffi::c_int {
+    use std::os::fd::IntoRawFd;
+    file.into_raw_fd()
 }
 
 pub fn same_filesystem(a: &Path, b: &Path) -> bool {
@@ -173,6 +187,13 @@ fn identity_of(meta: &fs::Metadata) -> super::Identity {
 /// The identity of an open file.
 pub fn file_identity(file: &File) -> io::Result<super::Identity> {
     file.metadata().map(|m| identity_of(&m))
+}
+
+/// `listed`, or what the file's identity became by reading a byte of it, on
+/// a system where that alone can move the change time. See Android's.
+#[cfg(not(target_os = "android"))]
+pub fn settled_identity(_file: &File, listed: super::Identity) -> super::Identity {
+    listed
 }
 
 /// The identity of whatever is at `path`, a link itself and never what it

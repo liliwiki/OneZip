@@ -5,16 +5,18 @@
 //! archive.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use ::tar::EntryType;
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::accounted::{Accounted, header_notes, record_notes};
 use super::storage::{Reader, Storage, Tail};
 use super::targz::{Group, MAX_HEADER, group};
-use super::{Codec, Format, Item, Kind, Opened, Sink, Stream, Unit, Worker, safe_path};
-use crate::fsutil;
+use super::{Codec, Format, Item, Kind, Opened, Sink, Stream, Unit, Worker, safe_unix_path};
+use crate::folders;
 
 /// Ends the refusal of a sparse entry. It is refused while the headers are
 /// read, before anything is extracted or cut from the archive.
@@ -36,6 +38,11 @@ struct Entry {
 struct Tar {
     storage: Arc<Storage>,
     entries: Vec<Entry>,
+    in_place: Option<String>,
+    /// Where every entry's header records lie, a global record's data
+    /// included.
+    headers: Vec<Range<u64>>,
+    attributes: bool,
 }
 
 pub fn open(storage: &Arc<Storage>, tail: Option<Arc<Tail>>) -> Result<Opened> {
@@ -45,6 +52,8 @@ pub fn open(storage: &Arc<Storage>, tail: Option<Arc<Tail>>) -> Result<Opened> {
     let mut entries = Vec::new();
     let mut end = 0u64;
     let mut headers = Vec::new();
+    let mut header_spans = Vec::new();
+    let mut attributes = false;
 
     while read_headers(&mut reader, &mut headers, resuming.is_some())? {
         let last = ::tar::Header::from_byte_slice(&headers[headers.len() - 512..]);
@@ -73,12 +82,16 @@ pub fn open(storage: &Arc<Storage>, tail: Option<Arc<Tail>>) -> Result<Opened> {
         let data_start = start
             .checked_add(e.raw_file_position())
             .context("reading the tar headers: an entry offset is invalid")?;
-        end = e
-            .size()
+        end = data_size(&mut e)?
             .checked_next_multiple_of(512)
             .filter(|&span| i64::try_from(span).is_ok())
             .and_then(|n| n.checked_add(data_start))
             .ok_or_else(|| anyhow!("reading the tar headers: an entry size is invalid"))?;
+        let global = e.header().entry_type().is_pax_global_extensions();
+        let mut notes = header_notes(&headers);
+        if !notes.unlisted {
+            header_spans.push(start..data_start);
+        }
         if let Some((item, target)) = describe(&mut e)? {
             units.push(Unit {
                 start,
@@ -92,20 +105,42 @@ pub fn open(storage: &Arc<Storage>, tail: Option<Arc<Tail>>) -> Result<Opened> {
                 target,
             });
         }
+        if global {
+            // Its records, which are at most `MAX_HEADER` here. Ones that
+            // can't be read stay unaccounted for.
+            let mut records = Vec::new();
+            let read = reader.seek(SeekFrom::Start(data_start)).and_then(|_| {
+                (&mut reader)
+                    .take(end - data_start)
+                    .read_to_end(&mut records)
+            });
+            let said = record_notes(&records, true);
+            if read.is_ok() && !said.unlisted {
+                header_spans.push(data_start..end);
+            }
+            notes.add(said);
+        }
+        attributes |= notes.attributes;
         reader
             .seek(SeekFrom::Start(end))
             .context("reading the tar headers")?;
     }
     super::size_links(units.iter_mut().flat_map(|u: &mut Unit| &mut u.items));
-    if resuming.is_none() {
+    let in_place = if resuming.is_none() {
         refuse_parts_after_the_end(storage, end)?;
-    }
+        check_data_after_the_end(storage, end)?
+    } else {
+        None
+    };
 
     Ok(Opened {
         name: "tar",
         format: Box::new(Tar {
             storage: storage.clone(),
             entries,
+            in_place,
+            headers: header_spans,
+            attributes,
         }),
         units,
         tail_start: resuming.unwrap_or(end),
@@ -142,6 +177,79 @@ fn refuse_parts_after_the_end(storage: &Storage, end: u64) -> Result<()> {
     Ok(())
 }
 
+fn check_data_after_the_end(storage: &Storage, end: u64) -> Result<Option<String>> {
+    let mut reader = storage.reader(None);
+    reader
+        .seek(SeekFrom::Start(end))
+        .with_context(|| format!("reading {}", storage.primary().display()))?;
+    let max_tail = crate::engine::max_tail();
+    let limit = storage
+        .parts()
+        .iter()
+        .skip(1)
+        .find(|p| p.start >= end)
+        .map_or(max_tail, |p| (p.start - end).min(max_tail));
+    let found = has_tar_header(reader.take(limit))
+        .with_context(|| format!("reading {}", storage.primary().display()))?;
+    Ok(found.then(|| {
+        format!(
+            "{} holds another tar after its end marker, which extracting in place would delete",
+            storage.primary().display()
+        )
+    }))
+}
+
+fn has_tar_header(mut r: impl Read) -> std::io::Result<bool> {
+    let mut block = [0u8; 512];
+    loop {
+        let mut filled = 0;
+        while filled < block.len() {
+            match r.read(&mut block[filled..])? {
+                0 => return Ok(false),
+                n => filled += n,
+            }
+        }
+        if block.iter().all(|&b| b == 0) {
+            continue;
+        }
+        if has_valid_tar_checksum(&block) {
+            return Ok(true);
+        }
+    }
+}
+
+/// GNU tar leaves a volume label's size blank, which the tar crate can't read
+/// as a number. A label has no data, so a blank size in the last of `headers`
+/// is written out as zero, once its checksum shows it is a header.
+pub(crate) fn settle_label(headers: &mut [u8]) {
+    let Some(block) = headers.last_chunk_mut::<512>() else {
+        return;
+    };
+    let blank = block[124..136].iter().all(|b| matches!(b, 0 | b' '));
+    if block[156] != b'V' || !blank || !has_valid_tar_checksum(block) {
+        return;
+    }
+    let mut header = ::tar::Header::from_byte_slice(block).clone();
+    header.set_size(0);
+    header.set_cksum();
+    block.copy_from_slice(header.as_bytes());
+}
+
+fn has_valid_tar_checksum(block: &[u8; 512]) -> bool {
+    let Ok(stored) = ::tar::Header::from_byte_slice(block).cksum() else {
+        return false;
+    };
+    let mut unsigned = 0u64;
+    let mut signed = 0i64;
+    for (i, &b) in block.iter().enumerate() {
+        let v = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned += u64::from(v);
+        signed += i64::from(v as i8);
+    }
+    let stored = u64::from(stored);
+    stored == unsigned || (signed >= 0 && stored == signed as u64)
+}
+
 fn only_zeros(mut r: impl Read) -> std::io::Result<bool> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -161,7 +269,10 @@ fn read_headers(reader: &mut impl Read, headers: &mut Vec<u8>, resuming: bool) -
     headers.clear();
     loop {
         match group(headers)? {
-            Group::Complete => return Ok(true),
+            Group::Complete => {
+                settle_label(headers);
+                return Ok(true);
+            }
             Group::End => return Ok(false),
             Group::Need(needed) => {
                 let n = reader
@@ -188,6 +299,21 @@ fn read_headers(reader: &mut impl Read, headers: &mut Vec<u8>, resuming: bool) -
             }
         }
     }
+}
+
+/// How many bytes of data follow an entry's header. A link or a folder has
+/// none, but some writers still give it a size, a hard link its file's.
+/// Skipping that many bytes would pass over the entries after it, and where
+/// that ends in the zeros after the last one, the archive would be deleted
+/// with those entries never seen. Only a pax archive may store a hard
+/// link's data, so there the size counts.
+pub(crate) fn data_size<R: Read>(e: &mut ::tar::Entry<'_, R>) -> Result<u64> {
+    let none = match e.header().entry_type() {
+        EntryType::Directory | EntryType::Symlink => true,
+        EntryType::Link => e.pax_extensions()?.is_none(),
+        _ => false,
+    };
+    Ok(if none { 0 } else { e.size() })
 }
 
 /// What a tar entry extracts to, and a symlink's target, which tar keeps in
@@ -219,13 +345,17 @@ pub(crate) fn describe<R: Read>(
                 .link_name()?
                 .map(|t| t.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            Kind::HardLink(safe_path(&target).ok_or_else(|| {
+            Kind::HardLink(safe_unix_path(&target).ok_or_else(|| {
                 anyhow!(
                     "hard link '{name}' points outside the destination folder; extraction refused"
                 )
             })?)
         }
         EntryType::XGlobalHeader => return Ok(None),
+        // GNU tar's `--label` names the archive, not a file in it. GNU tar,
+        // bsdtar and 7-Zip extract such a tar without it. One with data is
+        // refused below, or in place its data would go with the archive.
+        t if t.as_byte() == b'V' && e.size() == 0 => return Ok(None),
         EntryType::GNUSparse => {
             bail!("'{name}' is a sparse file{SPARSE}")
         }
@@ -234,7 +364,7 @@ pub(crate) fn describe<R: Read>(
     if pax_sparse {
         bail!("'{name}' is a sparse file{SPARSE}");
     }
-    let Some(path) = safe_path(&name) else {
+    let Some(path) = safe_unix_path(&name) else {
         // "./" at the top of many tarballs names the output folder itself.
         if kind == Kind::Dir {
             return Ok(None);
@@ -257,8 +387,8 @@ pub(crate) fn describe<R: Read>(
     // GNU tar writes times before 1970 as negative base-256 numbers, which
     // the tar crate hands back in two's complement.
     let mtime = pax_mtime
-        .or_else(|| header.mtime().ok().map(|s| s as i64))
-        .and_then(fsutil::from_epoch_secs);
+        .or_else(|| header.mtime().ok().map(|s| (s as i64, 0)))
+        .and_then(folders::from_epoch);
     let mode = header.mode().ok();
     Ok(Some((
         Item {
@@ -291,9 +421,9 @@ fn entry_kind(t: EntryType) -> String {
     }
 }
 
-/// The pax `mtime` record (in whole seconds rounded down) and whether any
-/// `GNU.sparse.` extension marks the entry as sparse.
-fn pax_fields<R: Read>(e: &mut ::tar::Entry<'_, R>) -> Result<(Option<i64>, bool)> {
+/// The pax `mtime` record, in seconds and nanoseconds from 1970, and whether
+/// any `GNU.sparse.` extension marks the entry as sparse.
+fn pax_fields<R: Read>(e: &mut ::tar::Entry<'_, R>) -> Result<(Option<(i64, u32)>, bool)> {
     let Some(extensions) = e.pax_extensions()? else {
         return Ok((None, false));
     };
@@ -303,21 +433,58 @@ fn pax_fields<R: Read>(e: &mut ::tar::Entry<'_, R>) -> Result<(Option<i64>, bool
         let key = ext.key_bytes();
         if key.starts_with(b"GNU.sparse.") {
             sparse = true;
-        } else if mtime.is_none()
-            && key == b"mtime"
-            && let Some(secs) = ext
-                .value()
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| v.is_finite())
-        {
-            mtime = Some(secs.floor() as i64);
+        } else if mtime.is_none() && key == b"mtime" {
+            mtime = ext.value().ok().and_then(pax_time);
         }
     }
     Ok((mtime, sparse))
 }
 
+/// A pax time, such as `1700000000.123456789` or `-5.25`, in seconds rounded
+/// down and the nanoseconds after them. Digits past the ninth are dropped,
+/// which rounds towards 1970, and a value written any other way, such as with
+/// an exponent, keeps its whole seconds.
+fn pax_time(value: &str) -> Option<(i64, u32)> {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let Some(secs) = whole.parse::<i64>().ok().filter(|_| digits(fraction)) else {
+        return value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v.floor() as i64, 0));
+    };
+    let nanos = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(9)
+        .fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+    if nanos == 0 || !whole.starts_with('-') {
+        return Some((secs, nanos));
+    }
+    Some((secs.checked_sub(1)?, 1_000_000_000 - nanos))
+}
+
 impl Format for Tar {
+    fn refuses_in_place(&self) -> Option<String> {
+        self.in_place.clone()
+    }
+
+    /// The headers and the files' data. Data under a folder or a link, what
+    /// pads an entry to a whole block and what follows the last one belong
+    /// to nothing.
+    fn accounted(&self, units: &[Unit]) -> Result<Option<Accounted>> {
+        let mut spans = self.headers.clone();
+        for u in units.iter().filter(|u| u.items[0].kind == Kind::File) {
+            let e = &self.entries[u.key];
+            spans.push(e.data_start..e.data_start + e.size);
+        }
+        Ok(Some(Accounted {
+            spans,
+            attributes: self.attributes,
+        }))
+    }
+
     fn worker(&self, _threads: u32) -> Result<Box<dyn Worker + '_>> {
         Ok(Box::new(TarWorker {
             fmt: self,
@@ -379,6 +546,27 @@ pub fn closing(hard_links: &[(&Path, &Path)]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pax_time_keeps_its_nanoseconds() {
+        for (value, time) in [
+            ("1700000000", Some((1_700_000_000, 0))),
+            ("1700000000.5", Some((1_700_000_000, 500_000_000))),
+            ("1700000000.123456789", Some((1_700_000_000, 123_456_789))),
+            ("1700000000.1234567899", Some((1_700_000_000, 123_456_789))),
+            ("-5", Some((-5, 0))),
+            ("-5.25", Some((-6, 750_000_000))),
+            ("-0.5", Some((-1, 500_000_000))),
+            ("-5.0", Some((-5, 0))),
+            ("1.7e9", Some((1_700_000_000, 0))),
+            ("", None),
+            ("today", None),
+            ("5.x", None),
+            ("nan", None),
+        ] {
+            assert_eq!(pax_time(value), time, "{value}");
+        }
+    }
 
     #[test]
     fn extended_header_groups_use_the_compressed_tar_limit() -> Result<()> {
@@ -537,5 +725,131 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("was not changed"), "{error}");
+    }
+
+    #[test]
+    fn joined_tars_are_refused_in_place_and_unchanged() -> Result<()> {
+        let mut combined = two_files();
+        combined.extend_from_slice(&two_files());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("joined.tar");
+        std::fs::write(&path, &combined)?;
+
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(&storage, None)?;
+        let why = opened
+            .format
+            .refuses_in_place()
+            .expect("joined tar must be refused in place");
+        assert!(
+            why.contains("holds another tar after its end marker"),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(&path)?, combined);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_archive_extracts_the_first_joined_tar() -> Result<()> {
+        let first = two_files();
+        let mut second = ::tar::Builder::new(Vec::new());
+        let mut header = ::tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(5);
+        second.append_data(&mut header, "c.txt", b"world".as_slice())?;
+        let mut combined = first;
+        combined.extend_from_slice(&second.into_inner()?);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("joined.tar");
+        std::fs::write(&path, &combined)?;
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out)?;
+
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(&storage, None)?;
+        assert!(opened.format.refuses_in_place().is_some());
+        assert_eq!(opened.units.len(), 2);
+
+        struct Collect(Vec<(std::path::PathBuf, Vec<u8>)>);
+        impl Sink for Collect {
+            fn item(&mut self, item: &Item, data: &mut dyn Read) -> Result<()> {
+                let mut buf = Vec::new();
+                data.read_to_end(&mut buf)?;
+                self.0.push((item.path.clone(), buf));
+                Ok(())
+            }
+        }
+        let mut sink = Collect(Vec::new());
+        let mut worker = opened.format.worker(1)?;
+        for unit in &opened.units {
+            worker.extract(unit, &mut sink)?;
+        }
+        assert_eq!(
+            sink.0,
+            vec![
+                (std::path::PathBuf::from("a.txt"), b"hello".to_vec()),
+                (std::path::PathBuf::from("b.txt"), b"hello".to_vec()),
+            ]
+        );
+        assert_eq!(std::fs::read(&path)?, combined);
+        Ok(())
+    }
+
+    #[test]
+    fn tar_with_one_mib_zero_padding_is_allowed_in_place() -> Result<()> {
+        let mut padded = two_files();
+        padded.resize(padded.len() + (1 << 20), 0);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("padded.tar");
+        std::fs::write(&path, &padded)?;
+
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(&storage, None)?;
+        assert_eq!(opened.format.refuses_in_place(), None);
+        assert_eq!(opened.units.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stray_zero_block_followed_by_headers_is_refused_in_place() -> Result<()> {
+        let mut first = two_files();
+        // Keep one zero block before the second tar's headers.
+        first.truncate(first.len() - 512);
+        first.extend_from_slice(&two_files());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stray-zero.tar");
+        std::fs::write(&path, &first)?;
+
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(&storage, None)?;
+        let why = opened
+            .format
+            .refuses_in_place()
+            .expect("stray zero block before headers must be refused in place");
+        assert!(
+            why.contains("holds another tar after its end marker"),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(&path)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn nonzero_junk_in_final_record_is_allowed_in_place() -> Result<()> {
+        let mut with_junk = two_files();
+        // Two zero end blocks followed by non-zero buffer junk in the last record.
+        let mut junk = [0xABu8; 512];
+        junk[..16].copy_from_slice(b"trailing junk...");
+        with_junk.extend_from_slice(&junk);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("junk.tar");
+        std::fs::write(&path, &with_junk)?;
+
+        let storage = Arc::new(Storage::open(&path, false)?);
+        let opened = open(&storage, None)?;
+        assert_eq!(opened.format.refuses_in_place(), None);
+        assert_eq!(opened.units.len(), 2);
+        Ok(())
     }
 }

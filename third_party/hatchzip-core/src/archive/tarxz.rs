@@ -34,6 +34,7 @@ use lzma_rust2::Lzma2Reader;
 use lzma_rust2::filter::{bcj::BcjReader, delta::DeltaReader};
 use sha2::{Digest, Sha256};
 
+use super::accounted::{Accounted, Notes};
 use super::raw::{self, Body, Raw};
 use super::storage::{Reader, Reads, Storage};
 use super::targz::{self, CodecKind, Event, Feed, Profile, StreamPoint, TarAt};
@@ -42,6 +43,8 @@ use super::{
     Format, Item, Kind, Opened, Sink, SolidStream, SolidWalker, Unit, Unsupported, Worker,
 };
 use crate::journal::Resume;
+
+mod inside;
 
 pub const NAME: &str = "tar.xz";
 
@@ -187,6 +190,38 @@ impl Running {
         }
     }
 
+    /// The check so far as one number, for a point inside a block: the
+    /// CRC-32 or the CRC-64's running state. 0 for the kinds a point inside
+    /// a block is never taken with.
+    fn value(&self) -> u64 {
+        match self {
+            Running::Crc32(h) => u64::from(h.clone().finalize()),
+            Running::Crc64(h) => h.state,
+            Running::Sha256(_) | Running::None => 0,
+        }
+    }
+
+    /// The check of a block whose output so far came to `value` (see
+    /// [`Self::value`]).
+    fn resumed(check: Check, value: u64) -> Result<Self> {
+        Ok(match check {
+            Check::Crc32 => {
+                let crc = u32::try_from(value).map_err(|_| {
+                    anyhow!(
+                        "the journal's resume point is inconsistent; the archive will not be \
+                         modified"
+                    )
+                })?;
+                Running::Crc32(crc32fast::Hasher::new_with_initial(crc))
+            }
+            Check::Crc64 => Running::Crc64(Crc64 { state: value }),
+            _ => bail!(
+                "the journal's resume point is inside a block whose check cannot be \
+                 carried; the archive will not be modified"
+            ),
+        })
+    }
+
     fn finish(self) -> Vec<u8> {
         match self {
             Running::Crc32(h) => h.finalize().to_le_bytes().to_vec(),
@@ -288,10 +323,17 @@ impl Solid {
         solid.raw = Some(match from {
             Some(r) => {
                 // The point is at a block header, so what is written is
-                // exactly the blocks before it.
+                // exactly the blocks before it, and for a point inside a
+                // block what the block gave before the point too.
                 let block = r.stream.as_ref().map_or(0, |s| s.block) as usize;
+                let inside = solid.resumed_inside().map_or(0, |p| p.out);
                 let before = solid.xz.streams.first().map_or(0, |s| {
-                    s.blocks.iter().take(block).map(|b| b.uncomp_len).sum()
+                    s.blocks
+                        .iter()
+                        .take(block)
+                        .map(|b| b.uncomp_len)
+                        .sum::<u64>()
+                        + inside
                 });
                 if before != r.written {
                     bail!(
@@ -304,6 +346,7 @@ impl Solid {
             None => Raw {
                 path: raw::output_name(solid.storage.primary(), &[".xz"]),
                 size: Some(size),
+                mtime: solid.storage.modified(),
             },
         });
         Ok(solid)
@@ -312,6 +355,28 @@ impl Solid {
     /// Walks the whole of what `from` leaves, or the whole archive.
     pub fn walk(&self, from: Option<&Resume>) -> Result<Walker> {
         Walker::new(self, from)
+    }
+
+    /// The one block of a one-block stream, when points can be taken
+    /// inside it.
+    fn one_block(&self) -> Option<(&Block, Check)> {
+        let stream = self.xz.streams.first()?;
+        match stream.blocks.as_slice() {
+            [b] => Some((b, stream.check)),
+            _ => None,
+        }
+    }
+
+    /// The dictionary a fresh walk decodes the stream's one block with,
+    /// taking points inside it, or `None` where it takes none.
+    fn inside_dict(&self) -> Option<u32> {
+        let (b, check) = self.one_block()?;
+        inside::usable(b, check).ok()
+    }
+
+    /// The resumed run's point, if it is inside the block.
+    fn resumed_inside(&self) -> Option<&targz::Inside> {
+        self.from.as_ref()?.stream.as_ref()?.inside.as_ref()
     }
 }
 
@@ -362,6 +427,20 @@ fn open_as(storage: &Arc<Storage>, from: Option<&Resume>, is_raw: bool) -> Resul
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    // A point inside the block decodes only with the patched lzma-rust2. A
+    // build without it (crates.io's, as `cargo install` makes) says so
+    // rather than reporting damage.
+    if !cfg!(lzma_snapshot)
+        && from
+            .and_then(|r| r.stream.as_ref())
+            .is_some_and(|s| s.inside.is_some())
+    {
+        return Err(anyhow::Error::new(Unsupported(anyhow!(
+            "the journal's resume point is inside an xz block, which this build cannot resume \
+             from; complete the extraction with the build that started it"
+        ))))
+        .with_context(|| format!("checking {name} (nothing was changed)"));
+    }
     storage.expect_reads(
         storage
             .original_len()
@@ -387,11 +466,20 @@ fn open_as(storage: &Arc<Storage>, from: Option<&Resume>, is_raw: bool) -> Resul
             {
                 e
             } else {
-                anyhow::Error::new(super::Damaged(e))
+                super::Damaged::unless_over_budget(e)
             }
         })
         .with_context(|| format!("checking {name} (nothing was changed)"))?;
     solid.profile = profile;
+    // Points inside the one block keep their decoder state in two snapshot
+    // files, which the space plan counts.
+    let dict = solid
+        .resumed_inside()
+        .map(|p| p.dict)
+        .or_else(|| solid.inside_dict());
+    if let (Some(dict), Some((b, _))) = (dict, solid.one_block()) {
+        solid.profile.side = inside::side(dict, b);
+    }
     let empty = items.iter().all(|i| i.size == 0);
     Ok(Opened {
         name: if is_raw { RAW } else { NAME },
@@ -425,6 +513,11 @@ impl Format for TarXz {
         Some(&self.solid)
     }
 
+    fn accounted(&self, _units: &[Unit]) -> Result<Option<Accounted>> {
+        let len = self.solid.storage.original_len();
+        Ok(self.solid.profile.notes.of_stream(len))
+    }
+
     fn refuses_in_place(&self) -> Option<String> {
         let stream = self.solid.xz.streams.first()?;
         let whole = stream.blocks.len() < 2;
@@ -436,13 +529,22 @@ impl Format for TarXz {
         };
         Some(match (whole, unchecked) {
             (true, false) if self.empty => return None,
+            // Points inside the block let it be freed as it decodes.
+            (true, false) if self.solid.resumed_inside().is_some() => return None,
+            (true, false) => match self.solid.one_block().map(|(b, c)| inside::usable(b, c)) {
+                Some(Ok(_)) => return None,
+                Some(Err(why)) if !why.is_empty() => format!(
+                    "the archive's whole {what} is inside one xz block{why}, so nothing of the \
+                     archive can be freed as it is extracted"
+                ),
+                _ => format!(
+                    "the archive's whole {what} is inside one xz block, so nothing of the \
+                     archive can be freed as it is extracted"
+                ),
+            },
             (true, true) => format!(
                 "the archive's whole {what} is inside one xz block and its blocks carry no \
                  check, so nothing of it can be freed as it is extracted"
-            ),
-            (true, false) => format!(
-                "the archive's whole {what} is inside one xz block, so nothing of the archive \
-                 can be freed as it is extracted"
             ),
             (false, true) => String::from(
                 "the archive's xz blocks carry no check, so damage inside them could not be \
@@ -598,6 +700,14 @@ struct XzFeed {
     /// The block being handed out from [`Ahead`], and how much of it is
     /// handed out.
     taking: Option<(Arc<Slot>, usize)>,
+    /// A one-block stream whose block has resume points inside it: the
+    /// dictionary its decoder is made with. See [`inside`].
+    inside_dict: Option<u32>,
+    /// The decoder of such a block, in place of `stage`.
+    inner: Option<inside::Inner>,
+    /// A resumed run's point inside the block: the archive byte it is at,
+    /// where the block's data ends, and what the journal recorded.
+    resume_inside: Option<(u64, u64, targz::Inside)>,
 }
 
 /// Blocks decoded ahead of the walk by a small pool of threads, in order,
@@ -883,7 +993,17 @@ impl XzFeed {
             ended: false,
             ahead: None,
             taking: None,
+            inside_dict: None,
+            inner: None,
+            resume_inside: None,
         }
+    }
+
+    /// Takes points inside the stream's one block too, decoding it with a
+    /// dictionary of `dict`. Nothing is decoded ahead: there is one block.
+    fn inside(mut self, dict: u32) -> Self {
+        self.inside_dict = Some(dict);
+        self
     }
 
     /// Decodes blocks on other threads ahead of the walk. For a walk over
@@ -946,13 +1066,18 @@ impl XzFeed {
         let b = &self.blocks[self.block];
         let len = b.uncomp_len as usize;
         let counted = b.comp_len * at as u64 / len as u64;
-        let _ = self
-            .storage
-            .reads()
-            .done
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
-                Some(d.saturating_sub(counted))
-            });
+        // `fetch_update` is deprecated from Rust 1.99, and `try_update`, its
+        // new name, needs 1.95, past the 1.93 this crate supports.
+        let reads = self.storage.reads();
+        let mut d = reads.done.load(Ordering::Relaxed);
+        while let Err(now) = reads.done.compare_exchange_weak(
+            d,
+            d.saturating_sub(counted),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            d = now;
+        }
         let mut stage = Stage::build(b, self.storage.reader(None), None)?;
         self.running = Running::new(self.check);
         let mut skip = vec![0u8; AHEAD_PIECE.min(at.max(1))];
@@ -1015,90 +1140,204 @@ impl XzFeed {
             ),
         }
         self.stage = None;
+        self.inner = None;
         self.block += 1;
         self.ended = self.block == self.blocks.len();
+        Ok(())
+    }
+
+    /// Starts the block with points inside it: from its start, or from the
+    /// resumed run's point.
+    fn start_inside(&mut self, dict: u32) -> Result<()> {
+        let b = &self.blocks[self.block];
+        match self.resume_inside.take() {
+            Some((from, end, point)) => {
+                self.inner = Some(inside::Inner::resumed(&self.storage, from, end, &point)?);
+                self.running = Running::resumed(self.check, point.check)?;
+                self.left = b.uncomp_len - point.out;
+            }
+            None => {
+                anyhow::ensure!(
+                    b.validated,
+                    "the journal's resume point names a block this archive no longer holds \
+                     whole, and will not be modified"
+                );
+                let end = b.data_off + b.comp_len;
+                self.inner = Some(inside::Inner::fresh(&self.storage, b.data_off, end, dict)?);
+                self.running = Running::new(self.check);
+                self.left = b.uncomp_len;
+            }
+        }
         Ok(())
     }
 }
 
 impl Feed for XzFeed {
     fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if self.stage.is_none() && self.taking.is_none() {
-            let Some(b) = self.blocks.get(self.block) else {
-                self.ended = true;
-                return Ok(0);
-            };
-            anyhow::ensure!(
-                b.validated,
-                "the journal's resume point names a block this archive no longer holds \
-                 whole, and will not be modified"
-            );
-            self.left = b.uncomp_len;
-            let slot = self.ahead.as_mut().and_then(|a| {
-                a.top_up(&self.blocks, self.block);
-                a.slot(self.block)
-            });
-            match slot {
-                Some(slot) => self.taking = Some((slot, 0)),
-                None => {
-                    let b = &self.blocks[self.block];
-                    self.stage = Some(Stage::build(b, self.storage.reader(None), None)?);
-                    self.running = Running::new(self.check);
+        if let Some(dict) = self.inside_dict {
+            loop {
+                if self.inner.is_none() {
+                    if self.block == self.blocks.len() {
+                        self.ended = true;
+                        return Ok(0);
+                    }
+                    self.start_inside(dict)?;
                 }
+                if self.left == 0 {
+                    let mut extra = [0u8; 1];
+                    let n = self
+                        .inner
+                        .as_mut()
+                        .expect("the block's decoder was just made")
+                        .fill(&mut extra)
+                        .with_context(|| {
+                            format!("decoding the archive's block {}", self.block + 1)
+                        })?;
+                    if n != 0 {
+                        bail!(
+                            "the archive's block {} decodes past what its container says; \
+                             it is damaged",
+                            self.block + 1
+                        );
+                    }
+                    self.finish_block()?;
+                    continue;
+                }
+                let want = self.left.min(buf.len() as u64) as usize;
+                let n = self
+                    .inner
+                    .as_mut()
+                    .expect("the block's decoder was just made")
+                    .fill(&mut buf[..want])
+                    .with_context(|| format!("decoding the archive's block {}", self.block + 1))?;
+                if n == 0 {
+                    bail!(
+                        "the archive's block {} decodes {} bytes short of what its container says; \
+                         it is damaged",
+                        self.block + 1,
+                        self.left
+                    );
+                }
+                self.left -= n as u64;
+                self.running.update(&buf[..n]);
+                if self.left == 0 {
+                    self.finish_block()?;
+                }
+                return Ok(n);
             }
         }
-        if self.taking.is_some() {
-            match self.take(buf) {
-                Some(n) => {
-                    if self.left == 0 {
-                        // Its check passed before its last bytes went out.
-                        self.taking = None;
+        loop {
+            if self.stage.is_none() && self.taking.is_none() {
+                let Some(b) = self.blocks.get(self.block) else {
+                    self.ended = true;
+                    return Ok(0);
+                };
+                anyhow::ensure!(
+                    b.validated,
+                    "the journal's resume point names a block this archive no longer holds \
+                     whole, and will not be modified"
+                );
+                self.left = b.uncomp_len;
+                let slot = self.ahead.as_mut().and_then(|a| {
+                    a.top_up(&self.blocks, self.block);
+                    a.slot(self.block)
+                });
+                match slot {
+                    Some(slot) => self.taking = Some((slot, 0)),
+                    None => {
+                        let b = &self.blocks[self.block];
+                        self.stage = Some(Stage::build(b, self.storage.reader(None), None)?);
+                        self.running = Running::new(self.check);
+                    }
+                }
+            }
+            if self.taking.is_some() {
+                match self.take(buf) {
+                    Some(n) => {
+                        if self.left == 0 {
+                            // Its check passed before its last bytes went out.
+                            self.taking = None;
+                            if let Some(a) = self.ahead.as_mut() {
+                                a.done(self.block);
+                            }
+                            self.block += 1;
+                            self.ended = self.block == self.blocks.len();
+                            if let Some(a) = self.ahead.as_mut() {
+                                a.top_up(&self.blocks, self.block);
+                            }
+                        }
+                        return Ok(n);
+                    }
+                    None => {
                         if let Some(a) = self.ahead.as_mut() {
                             a.done(self.block);
                         }
-                        self.block += 1;
-                        self.ended = self.block == self.blocks.len();
-                        if let Some(a) = self.ahead.as_mut() {
-                            a.top_up(&self.blocks, self.block);
-                        }
+                        self.take_over()?;
                     }
-                    return Ok(n);
-                }
-                None => {
-                    if let Some(a) = self.ahead.as_mut() {
-                        a.done(self.block);
-                    }
-                    self.take_over()?;
                 }
             }
+            if self.left == 0 {
+                let mut extra = [0u8; 1];
+                let n = self
+                    .stage
+                    .as_mut()
+                    .expect("the block's chain was just built")
+                    .read(&mut extra)
+                    .with_context(|| format!("decoding the archive's block {}", self.block + 1))?;
+                if n != 0 {
+                    bail!(
+                        "the archive's block {} decodes past what its container says; \
+                         it is damaged",
+                        self.block + 1
+                    );
+                }
+                self.finish_block()?;
+                continue;
+            }
+            let want = self.left.min(buf.len() as u64) as usize;
+            let n = self
+                .stage
+                .as_mut()
+                .expect("the block's chain was just built")
+                .read(&mut buf[..want])
+                .with_context(|| format!("decoding the archive's block {}", self.block + 1))?;
+            if n == 0 {
+                bail!(
+                    "the archive's block {} decodes {} bytes short of what its container says; \
+                     it is damaged",
+                    self.block + 1,
+                    self.left
+                );
+            }
+            self.left -= n as u64;
+            self.running.update(&buf[..n]);
+            if self.left == 0 {
+                self.finish_block()?;
+            }
+            return Ok(n);
         }
-        let want = self.left.min(buf.len() as u64) as usize;
-        let n = self
-            .stage
-            .as_mut()
-            .expect("the block's chain was just built")
-            .read(&mut buf[..want])
-            .with_context(|| format!("decoding the archive's block {}", self.block + 1))?;
-        if n == 0 {
-            bail!(
-                "the archive's block {} decodes {} bytes short of what its container says; \
-                 it is damaged",
-                self.block + 1,
-                self.left
-            );
-        }
-        self.left -= n as u64;
-        self.running.update(&buf[..n]);
-        if self.left == 0 {
-            self.finish_block()?;
-        }
-        Ok(n)
     }
 
     fn restartable(&self) -> bool {
+        // Inside a block with points inside it: between two LZMA2 chunks,
+        // with output of the block still to come (at its end the block's
+        // check runs first, and then there is no block left).
+        if let Some(inner) = &self.inner {
+            return self.left > 0 && inner.restartable();
+        }
         // A block's end is the only place the stream restarts from, and it
-        // was just verified: the next block's header is intact.
+        // was just verified: the next block's header is intact. A block
+        // with points inside it only ever reaches its start here, where
+        // there is nothing to save.
         self.stage.is_none() && self.taking.is_none() && !self.ended
+    }
+
+    fn keep_state(&mut self, keep: super::Keep<'_>) -> Result<bool> {
+        let check = self.running.value();
+        match &mut self.inner {
+            Some(inner) => inner.keep_state(keep, check, self.left),
+            None => Ok(true),
+        }
     }
 
     fn point(&self, tar_pos: u64, at: TarAt, written: u64) -> Result<Resume> {
@@ -1106,11 +1345,19 @@ impl Feed for XzFeed {
             .blocks
             .get(self.block)
             .ok_or_else(|| anyhow!("the stream has no block a resume point could follow"))?;
+        let (byte, inside) = match &self.inner {
+            Some(inner) => {
+                let (byte, inside) = inner.point()?;
+                (byte, Some(inside))
+            }
+            None => (b.header_off, None),
+        };
         Ok(Resume {
             unit: 0,
             written,
-            // Points are at block headers, always whole bytes.
-            bit: b.header_off * 8,
+            // Points are at block headers or LZMA2 chunk headers, always
+            // whole bytes.
+            bit: byte * 8,
             crc: 0,
             stream: Some(Box::new(StreamPoint {
                 kind: CodecKind::Xz,
@@ -1123,6 +1370,7 @@ impl Feed for XzFeed {
                 combined_crc: None,
                 tar_pos,
                 at,
+                inside,
             })),
         })
     }
@@ -1130,6 +1378,8 @@ impl Feed for XzFeed {
     fn point_byte(&self) -> Option<u64> {
         if self.ended {
             None
+        } else if let Some(inner) = &self.inner {
+            Some(inner.at())
         } else {
             self.blocks.get(self.block).map(|b| b.header_off)
         }
@@ -1151,13 +1401,18 @@ impl Walker {
             .first()
             .ok_or_else(|| anyhow!("the archive holds no xz stream"))?;
         let feed = match from {
-            None => XzFeed::new(
-                solid.storage.clone(),
-                stream.check,
-                stream.blocks.clone(),
-                0,
-            )
-            .decoding_ahead(),
+            None => {
+                let feed = XzFeed::new(
+                    solid.storage.clone(),
+                    stream.check,
+                    stream.blocks.clone(),
+                    0,
+                );
+                match solid.inside_dict() {
+                    Some(dict) => feed.inside(dict),
+                    None => feed.decoding_ahead(),
+                }
+            }
             Some(r) => {
                 let s = r.stream.as_ref().ok_or_else(|| {
                     anyhow!("the journal's resume point does not belong to a compressed tar")
@@ -1181,28 +1436,75 @@ impl Walker {
                     bail!(
                         "the journal's resume point names block {}, which the archive's \
                          xz stream does not hold",
-                        block + 1
+                        block.saturating_add(1)
                     );
                 };
-                if !b.validated || b.header_off != r.bit / 8 {
-                    bail!(
-                        "the journal's resume point is inconsistent; the archive will \
-                         not be modified"
-                    );
-                }
                 if !matches!(s.at, TarAt::File { .. }) && r.written != 0 {
                     bail!(
                         "the journal's resume point claims a file is open where none is; \
                          the archive will not be modified"
                     );
                 }
-                XzFeed::new(
-                    solid.storage.clone(),
-                    stream.check,
-                    stream.blocks.clone(),
-                    block,
-                )
-                .decoding_ahead()
+                let inconsistent = || {
+                    anyhow!(
+                        "the journal's resume point is inconsistent; the archive will not be \
+                         modified"
+                    )
+                };
+                match &s.inside {
+                    None => {
+                        if !b.validated || b.header_off != r.bit / 8 {
+                            return Err(inconsistent());
+                        }
+                        XzFeed::new(
+                            solid.storage.clone(),
+                            stream.check,
+                            stream.blocks.clone(),
+                            block,
+                        )
+                        .decoding_ahead()
+                    }
+                    Some(point) => {
+                        // Points inside a block are only taken in a stream
+                        // of one block, between two of its chunks: after the
+                        // block's first byte of data and before its last.
+                        // Its header may be freed, so where its data ends
+                        // and its check lies come from the index.
+                        let (end, check_off) =
+                            inside::data_end_and_check(b, stream.check).ok_or_else(inconsistent)?;
+                        let from_byte = r.bit / 8;
+                        let start = if b.validated {
+                            b.data_off
+                        } else {
+                            b.header_off
+                        };
+                        if stream.blocks.len() != 1
+                            || r.bit % 8 != 0
+                            || from_byte <= start
+                            || from_byte >= end
+                            || point.out == 0
+                            || point.out >= b.uncomp_len
+                            // The one block starts the stream, so what it
+                            // gave before the point is where the tar is.
+                            || s.tar_pos != point.out
+                            || point.dict > inside::MAX_DICT
+                            || !point.xxh64.is_empty()
+                            || (b.validated
+                                && (b.data_off + b.comp_len != end
+                                    || b.check_off != check_off
+                                    || inside::usable(b, stream.check) != Ok(point.dict)))
+                        {
+                            return Err(inconsistent());
+                        }
+                        let mut blocks = stream.blocks.clone();
+                        blocks[block].check_off = check_off;
+                        let mut feed =
+                            XzFeed::new(solid.storage.clone(), stream.check, blocks, block)
+                                .inside(point.dict);
+                        feed.resume_inside = Some((from_byte, end, point.clone()));
+                        feed
+                    }
+                }
             }
         };
         Ok(Self {
@@ -1228,12 +1530,24 @@ impl SolidWalker for Walker {
         self.next(max)
     }
 
+    fn limit(&mut self, budget: super::storage::Budget) {
+        self.inner.limit(budget);
+    }
+
     fn point(&self) -> Result<Resume> {
         self.point()
     }
 
     fn point_byte(&self) -> Option<u64> {
         self.point_byte()
+    }
+
+    fn keep_state(&mut self, keep: super::Keep<'_>) -> Result<bool> {
+        self.inner.keep_state(keep)
+    }
+
+    fn notes(&self) -> Notes {
+        self.inner.notes()
     }
 }
 
@@ -1605,8 +1919,14 @@ mod tests {
         h.set_mode(0o644);
         b.append_data(&mut h, "one", &b"x"[..]).unwrap();
         let (_dir, o) = opened_tar(&b.into_inner().unwrap());
-        let why = o.format.refuses_in_place().expect("one byte is file data");
-        assert!(why.contains("one xz block"), "got: {why}");
+        // One byte is file data. A build that can save the decoder takes
+        // points inside the block and frees it as it goes; one that cannot
+        // refuses it.
+        let why = o.format.refuses_in_place();
+        assert_eq!(why.is_none(), cfg!(lzma_snapshot), "got: {why:?}");
+        if let Some(why) = why {
+            assert!(why.contains("one xz block"), "got: {why}");
+        }
     }
 
     #[test]
@@ -1707,5 +2027,219 @@ mod tests {
         let out = decode("uneven");
         assert_eq!(out.len(), 29_491_200);
         assert!(out.iter().enumerate().all(|(i, b)| *b == (i % 256) as u8));
+    }
+
+    /// A resumed run inside a block may have freed its header, so where the
+    /// block's data ends and its check lies come from the index alone. They
+    /// must be where the header says, for every block and check the real xz
+    /// CLI wrote.
+    #[test]
+    fn the_index_alone_places_every_block_end_and_check() {
+        for name in [
+            "t1", "multi", "uneven", "crc32", "nocheck", "sha256", "bcj", "delta",
+        ] {
+            let xz = parse(name);
+            let check = xz.streams[0].check;
+            for b in &xz.streams[0].blocks {
+                assert_eq!(
+                    inside::data_end_and_check(b, check),
+                    Some((b.data_off + b.comp_len, b.check_off)),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// Points inside a block need a CRC check, LZMA2 with no filter in
+    /// front, and a dictionary within the cap; anything else says why.
+    #[test]
+    fn points_inside_a_block_are_taken_only_where_the_state_can_be_kept() {
+        let one = |name| {
+            let xz = parse(name);
+            (xz.streams[0].blocks[0].clone(), xz.streams[0].check)
+        };
+        let (b, check) = one("t1");
+        let usable = inside::usable(&b, check);
+        assert_eq!(usable.is_ok(), cfg!(lzma_snapshot), "{usable:?}");
+        if !cfg!(lzma_snapshot) {
+            return;
+        }
+        let (bcj, c) = one("bcj");
+        assert_eq!(
+            inside::usable(&bcj, c),
+            Err(" behind a BCJ or delta filter".into())
+        );
+        let (sha, c) = one("sha256");
+        assert_eq!(inside::usable(&sha, c), Err(" checked with SHA-256".into()));
+        assert_eq!(inside::usable(&b, Check::None), Err(String::new()));
+        let mut big = b.clone();
+        big.uncomp_len = 1 << 30;
+        big.filters = vec![Filter::Lzma2 {
+            dict_size: inside::MAX_DICT,
+        }];
+        assert_eq!(inside::usable(&big, check), Ok(inside::MAX_DICT));
+        big.filters = vec![Filter::Lzma2 {
+            dict_size: inside::MAX_DICT * 2,
+        }];
+        let why = inside::usable(&big, check).unwrap_err();
+        assert!(why.contains("needs too much room to resume"), "{why}");
+        // The space plan counts two files of the dictionary, or of the
+        // block's output if that is smaller.
+        assert_eq!(
+            inside::side(inside::MAX_DICT, &big),
+            2 * (u64::from(inside::MAX_DICT) + (64 << 10))
+        );
+        big.uncomp_len = 1000;
+        assert_eq!(
+            inside::side(inside::MAX_DICT, &big),
+            2 * (1000 + (64 << 10))
+        );
+    }
+
+    /// Which block a point is at is a number from the journal, named one
+    /// higher in the refusal, as people count.
+    #[test]
+    fn a_point_at_the_last_block_a_number_can_name_is_refused() {
+        let point: Resume = serde_json::from_str(
+            r#"{"unit":0,"written":0,"bit":96,"crc":0,"stream":{"kind":"xz","member_start":false,"member_crc":0,"member_len":0,"window":"","block":18446744073709551615,"tar_pos":0,"at":"boundary"}}"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.xz");
+        std::fs::write(&path, fixture("multi")).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let e = open(&storage, Some(&point)).err().unwrap();
+        assert!(format!("{e:#}").contains("names"), "{e:#}");
+    }
+
+    /// A build without the patched lzma-rust2, handed a journal whose point
+    /// is inside the block, says the build that started the run finishes
+    /// it, and does not report the archive as damaged.
+    #[cfg(not(lzma_snapshot))]
+    #[test]
+    fn a_build_without_the_fork_refuses_a_point_inside_the_block_as_unsupported() {
+        let point: Resume = serde_json::from_str(
+            r#"{"unit":0,"written":0,"bit":800,"crc":0,"stream":{"kind":"xz","member_start":false,"member_crc":0,"member_len":0,"window":"","tar_pos":7000,"at":"boundary","inside":{"out":7000,"check":1,"dict":65536,"slot":0,"len":3,"sha256":"00","next_len":0,"next_sha256":"00"}}}"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t1.xz");
+        std::fs::write(&path, fixture("t1")).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let e = open(&storage, Some(&point)).err().unwrap();
+        assert!(
+            e.chain().any(|c| c.is::<super::super::Unsupported>()),
+            "{e:#}"
+        );
+        assert!(!e.chain().any(|c| c.is::<super::super::Damaged>()), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("complete the extraction with the build that started it"),
+            "{e:#}"
+        );
+    }
+
+    /// Builds a valid CRC-32 XZ stream containing one LZMA2 block per slice
+    /// in `payloads` (empty slices become valid 0-byte uncompressed blocks).
+    fn xz_with_blocks(payloads: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let flags = [0x00u8, 0x01]; // CRC-32
+        out.extend_from_slice(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]);
+        out.extend_from_slice(&flags);
+        out.extend_from_slice(&crc32fast::hash(&flags).to_le_bytes());
+
+        let mut records: Vec<(u64, u64)> = Vec::new();
+        for &payload in payloads {
+            // 12-byte block header: 1 filter (LZMA2, 4 KiB dict), no stored sizes.
+            let mut hdr = [0u8; 12];
+            hdr[0] = 2; // (2 + 1) * 4 = 12 bytes
+            hdr[1] = 0; // 1 filter
+            hdr[2] = 0x21; // LZMA2
+            hdr[3] = 1; // 1 property byte
+            hdr[4] = 0; // dict = 4 KiB
+            let crc = crc32fast::hash(&hdr[..8]);
+            hdr[8..12].copy_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&hdr);
+
+            let mut comp = Vec::new();
+            if !payload.is_empty() {
+                assert!(payload.len() <= 65536);
+                let len_m1 = (payload.len() - 1) as u16;
+                comp.push(0x01); // uncompressed chunk, reset dict
+                comp.extend_from_slice(&len_m1.to_be_bytes());
+                comp.extend_from_slice(payload);
+            }
+            comp.push(0x00); // LZMA2 end-of-payload marker
+            let unpadded = (hdr.len() + comp.len() + 4) as u64;
+            out.extend_from_slice(&comp);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+            out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+            records.push((unpadded, payload.len() as u64));
+        }
+
+        let push_vli = |buf: &mut Vec<u8>, mut v: u64| {
+            while v >= 0x80 {
+                buf.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            buf.push(v as u8);
+        };
+        let mut idx = vec![0x00];
+        push_vli(&mut idx, records.len() as u64);
+        for (unpadded, uncomp) in records {
+            push_vli(&mut idx, unpadded);
+            push_vli(&mut idx, uncomp);
+        }
+        while !idx.len().is_multiple_of(4) {
+            idx.push(0);
+        }
+        let idx_crc = crc32fast::hash(&idx);
+        idx.extend_from_slice(&idx_crc.to_le_bytes());
+        let backward = ((idx.len() / 4) - 1) as u32;
+        out.extend_from_slice(&idx);
+
+        let mut footer_body = [0u8; 6];
+        footer_body[..4].copy_from_slice(&backward.to_le_bytes());
+        footer_body[4..6].copy_from_slice(&flags);
+        out.extend_from_slice(&crc32fast::hash(&footer_body).to_le_bytes());
+        out.extend_from_slice(&footer_body);
+        out.extend_from_slice(b"YZ");
+        out
+    }
+
+    #[test]
+    fn empty_xz_block_decodes_cleanly() {
+        for (name, payloads, want) in [
+            ("empty-only", &[&b""[..]][..], b"".as_slice()),
+            (
+                "empty-then-data",
+                &[&b""[..], &b"hello"[..]][..],
+                b"hello".as_slice(),
+            ),
+            (
+                "data-empty-data",
+                &[&b"hi "[..], &b""[..], &b"there"[..]][..],
+                b"hi there".as_slice(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("{name}.xz"));
+            std::fs::write(&path, xz_with_blocks(payloads)).unwrap();
+            let storage = Arc::new(Storage::open(&path, false).unwrap());
+            let xz = Xz::parse(&mut storage.reader(None), storage.original_len()).unwrap();
+            let stream = xz.streams.into_iter().next().unwrap();
+            let mut feed = XzFeed::new(storage, stream.check, stream.blocks, 0);
+            let mut decoded = Vec::new();
+            let mut buf = [0u8; 64];
+            loop {
+                let n = feed.fill(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                decoded.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(decoded, want, "{name}");
+        }
     }
 }

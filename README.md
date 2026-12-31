@@ -1,7 +1,7 @@
 # OneZip
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](https://github.com/liliwiki/OneZip)
-[![Rust](https://img.shields.io/badge/Rust-1.93+-B7410E)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.95+-B7410E)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -122,7 +122,7 @@ docs/                    The original design draft and release notes
 
 ## Development
 
-Requires Rust 1.93 or newer (MSVC toolchain) and Visual Studio Build Tools with the C++ workload and the Windows SDK.
+Requires Rust 1.95 or newer (MSVC toolchain) and Visual Studio Build Tools with the C++ workload and the Windows SDK.
 
 ```powershell
 cargo build --release

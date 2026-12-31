@@ -3,10 +3,13 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+pub use super::unix::RAR_HELD;
 #[cfg(feature = "rar")]
 pub(crate) use super::unix::decode_rar_path;
 pub(crate) use super::unix::file_id;
 pub(crate) use super::unix::file_link_count;
+#[cfg(feature = "rar")]
+pub(crate) use super::unix::rar_descriptor;
 
 pub use super::unix::{
     LINKS_COME_BACK, MAX_ALLOCATION_UNIT, SYMLINKS, Uncached, allocated_bytes, allocation_unit,
@@ -17,9 +20,9 @@ pub use super::unix::{
     names, no_hard_links, open_exclusive, open_existing_no_follow, open_folder_no_follow,
     open_read_no_follow, open_source, opened_for_writing, others_can_read, path_identity, path_len,
     read_at, read_back_open, read_back_read, read_exact_at, remove_same, rename_flushed, safe_name,
-    same_file, same_filesystem, set_len_now, set_mode_no_follow, shown_path, symlink_is_ours,
-    sync_dir, unlock_file, unlock_file_no_follow, unlock_folder, unread_cause, write_all_at,
-    zip_link_target, zip_mode,
+    same_file, same_filesystem, set_len_now, set_mode_no_follow, settled_identity, shown_path,
+    symlink_is_ours, sync_dir, unlock_file, unlock_file_no_follow, unlock_folder, unread_cause,
+    write_all_at, zip_link_target, zip_mode,
 };
 
 /// Renames `from` to `to`, failing with `AlreadyExists` instead of
@@ -56,6 +59,61 @@ pub fn special_file(_path: &Path, meta: &std::fs::Metadata) -> Option<&'static s
         "a cloud placeholder whose data is not on this Mac; download it first, or move it out \
          of the folder",
     )
+}
+
+/// Whether the item's data is in the cloud and not on this Mac, so that
+/// reading it, or listing it when it is a folder, would download it.
+pub fn is_placeholder(meta: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    meta.st_flags() & SF_DATALESS != 0
+}
+
+unsafe extern "C" {
+    fn getiopolicy_np(kind: libc::c_int, scope: libc::c_int) -> libc::c_int;
+    fn setiopolicy_np(kind: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+}
+
+// From sys/resource.h; libc has neither.
+const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
+const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: libc::c_int = 1;
+const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+
+/// While this lives, reading a cloud placeholder fails in this process
+/// instead of downloading it, so a file whose data leaves the Mac after it
+/// was looked at is not fetched either.
+pub struct NoDownloads(libc::c_int);
+
+impl NoDownloads {
+    pub fn begin() -> Self {
+        // SAFETY: both calls take integers and touch no memory of ours.
+        unsafe {
+            let before = getiopolicy_np(
+                IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+                IOPOL_SCOPE_PROCESS,
+            );
+            setiopolicy_np(
+                IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+                IOPOL_SCOPE_PROCESS,
+                IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+            );
+            Self(before)
+        }
+    }
+}
+
+impl Drop for NoDownloads {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: as above.
+            unsafe {
+                setiopolicy_np(
+                    IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+                    IOPOL_SCOPE_PROCESS,
+                    self.0,
+                );
+            }
+        }
+    }
 }
 
 /// Attributes macOS attaches for its own bookkeeping on this Mac, which say
@@ -183,6 +241,55 @@ fn file_system_of(f: &File) -> io::Result<(String, bool)> {
     ))
 }
 
+/// What APFS may hold past the data of a file larger than
+/// [`crate::fsutil::LARGE_FILE`] while it is written: files of 256 MiB
+/// to 1 GiB written several at once kept up to 14.25 MiB each more than
+/// their size, in steps of 2 MiB, after `fsync`, `F_FULLFSYNC`, a rename and
+/// 20 s; files of 160 MiB or less only do on a slow disk. Finished files
+/// give it back ([`give_back_ahead`]); the files being written at once still
+/// hold it. A file system that can't be asked is taken for APFS. HFS+ and
+/// the others were not measured.
+pub fn large_file_slack(dir: &Path) -> u64 {
+    match File::open(dir).and_then(|d| file_system_of(&d)) {
+        Ok((kind, _)) if kind != "apfs" => 0,
+        _ => 20 << 20,
+    }
+}
+
+/// A file at least this long may have had blocks taken ahead of it; see
+/// [`give_back_ahead`]. Of files shorter than 8 MiB none was seen to.
+const AHEAD_FROM: u64 = 1 << 20;
+
+/// Gives back what APFS took ahead of `file`, whose data is all written.
+/// Returns whether there was anything to do.
+///
+/// When a file's data reaches the disk while the file still grows, as on a
+/// slow or busy disk, APFS takes blocks past its end for what may follow, 16
+/// MiB at a time for a large file, and the finished file keeps what it did
+/// not use. A file of 100 MiB written with a pause of 10 ms after each MiB
+/// kept 13 MiB, on macOS 15.8 and 26.7 alike; written at once, nothing. The
+/// flush of a finished file can take more. Closing the file, a full flush, a
+/// same-size `ftruncate` and punching past the end all leave it. Making the
+/// file longer and cutting it back gives it all back at once, and the flush
+/// after that takes nothing more, also where nothing was taken yet. So every
+/// file is treated, not only one that shows it. It mostly took 0.1 to 7 ms
+/// on GitHub's runners, up to 35 ms at times, and once 0.9 s on a disk image.
+///
+/// This moves the file's modification time, which is set after it.
+pub fn give_back_ahead(file: &File) -> io::Result<bool> {
+    let len = file.metadata()?.len();
+    // FAT and exFAT write zeros up to the longer length.
+    if len < AHEAD_FROM || file_system_of(file)?.0 != "apfs" {
+        return Ok(false);
+    }
+    // A file as long as any may be has nothing to grow by, and keeps it.
+    if file.set_len(len + AHEAD_FROM).is_err() {
+        return Ok(false);
+    }
+    file.set_len(len)?;
+    Ok(true)
+}
+
 /// Why pack does not remove files from the file system `dir` is on: one
 /// whose flush it cannot rely on, a network or FUSE mount, or one that
 /// cannot tell a changed file from an unchanged one, FAT and exFAT.
@@ -271,6 +378,15 @@ pub const DECODE_AHEAD_BYTES: u64 = if cfg!(target_pointer_width = "64") {
     96 << 20
 };
 
+/// The largest LZMA2 dictionary a resume point inside an xz block saves.
+/// The state is about that large, and checking it holds up to four copies
+/// in memory for a moment. A 32-bit build gets 16 MiB.
+pub const SNAPSHOT_DICT_MAX: u32 = if cfg!(target_pointer_width = "64") {
+    64 << 20
+} else {
+    16 << 20
+};
+
 /// A batch's finished files are staged together at its commit or resume
 /// point, several at a time ([`super::flush_files`]), not one at a time on
 /// the thread that wrote them. A compressed tar is decoded on one thread,
@@ -352,6 +468,16 @@ pub fn stage_file(file: &File, out: &Path) -> io::Result<()> {
 /// Stages a folder that holds new names of a batch; see [`stage`].
 pub fn stage_dir(dir: &Path, out: &Path) -> io::Result<()> {
     stage(&File::open(dir)?, out)
+}
+
+/// Whether a full flush (`File::sync_all`) of a file in the folder `dir`
+/// also does what [`sync_batch`] does for `out`: `dir` is on the same
+/// volume, one of [`flushes_together`], so that `F_FULLFSYNC` drains what
+/// was staged for `out` too. False when it can't be told.
+pub fn full_flush_covers(dir: &Path, out: &Path) -> bool {
+    File::open(dir)
+        .and_then(|d| staged_with(&d, out))
+        .unwrap_or(false)
 }
 
 /// Not needed here: each file and folder is flushed on its own, whatever
@@ -437,7 +563,7 @@ pub fn keeps_file_numbers(file: &File) -> io::Result<Option<bool>> {
     })
 }
 
-fn block_size(file: &File) -> io::Result<u64> {
+pub(super) fn block_size(file: &File) -> io::Result<u64> {
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
         return Err(io::Error::last_os_error());
@@ -456,7 +582,13 @@ pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     if start >= end {
         return Ok(true);
     }
-    let (Ok(off), Ok(len)) = (i64::try_from(start), i64::try_from(end - start)) else {
+    punch_blocks(file, start, end - start)
+}
+
+/// [`punch_hole`] for a range already on whole blocks of `file`, without
+/// asking the filesystem for its block size again.
+pub(super) fn punch_blocks(file: &File, start: u64, len: u64) -> io::Result<bool> {
+    let (Ok(off), Ok(len)) = (i64::try_from(start), i64::try_from(len)) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let arg = libc::fpunchhole_t {
@@ -472,8 +604,10 @@ pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<bool> {
         let e = io::Error::last_os_error();
         match e.raw_os_error() {
             Some(libc::EINTR) => continue,
-            // APFS answers ENOSPC for a file that shares blocks with a clone:
-            // punching it would need new space instead of freeing any.
+            // ENOSPC was put down to APFS refusing a file that shares blocks
+            // with a clone. macOS 27.0 does not refuse one: the call
+            // succeeds and the file's allocated size falls, but no space
+            // comes back ([`held_elsewhere`] tells).
             // macOS 27's FAT32 driver (fskit) answers ENOTTY, where older
             // releases answered ENOTSUP.
             Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSPC | libc::ENOTTY) => {
@@ -484,8 +618,296 @@ pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<bool> {
                 }
                 return Ok(false);
             }
-            _ => return Err(e),
+            _ => {
+                // The sparse writer turns punching off on this too, silently.
+                if cfg!(debug_assertions) {
+                    eprintln!("hatchzip: F_PUNCHHOLE failed for {len} bytes at {off}: {e}");
+                }
+                return Err(e);
+            }
         }
+    }
+}
+
+/// How much of `file` a clone or a snapshot holds too: what APFS allocated
+/// for its data less what it says is private to it, "not trapped inside a
+/// clone or snapshot" (`getattrlist(2)`). A resource fork counts in neither.
+/// Data not yet on disk is allocated but not private, so a file that looks
+/// shared is flushed and asked again.
+///
+/// A file the system compressed keeps its data in the resource fork, which
+/// has no private size, so for one there is no answer.
+///
+/// A file that was never cloned lacks `EF_MAY_SHARE_BLOCKS`, so only a
+/// snapshot can hold its data. The flag stays after the clone is deleted, and
+/// such a file in a snapshot counts as cloned. The clone count can't tell: it
+/// is 1 again once one byte of either file changed.
+///
+/// HFS+ has neither clones nor snapshots of its own.
+pub fn held_elsewhere(file: &File) -> io::Result<super::Held> {
+    use super::Held;
+    use std::os::macos::fs::MetadataExt;
+    match file_system_of(file)?.0.as_str() {
+        "apfs" => {}
+        "hfs" => return Ok(Held::Bytes(0)),
+        _ => return Ok(Held::Unknown),
+    }
+    if file.metadata()?.st_flags() & libc::UF_COMPRESSED != 0 {
+        return Ok(Held::Unknown);
+    }
+    match shared_bytes(file)? {
+        Some((0, _)) => return Ok(Held::Bytes(0)),
+        Some(_) => {}
+        None => return Ok(Held::Unknown),
+    }
+    // SAFETY: a plain call on an open descriptor.
+    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(match shared_bytes(file)? {
+        Some((n, false)) if n > 0 => Held::Snapshot(n),
+        Some((n, _)) => Held::Bytes(n),
+        None => Held::Unknown,
+    })
+}
+
+/// Writes out everything the volume of `dir` still has in memory and waits
+/// for it, for a caller about to ask [`held_elsewhere`] about many files: on
+/// APFS a file not on disk yet looks shared, and each of those would be
+/// flushed on its own. Returns whether there was a reason to; the other file
+/// systems answer without. The drive's own cache is left as it is.
+pub fn flush_to_ask(dir: &Path) -> io::Result<bool> {
+    // From unistd.h; the libc crate has neither.
+    const SYNC_VOLUME_WAIT: libc::c_int = 2;
+    unsafe extern "C" {
+        fn fsync_volume_np(fd: libc::c_int, flags: libc::c_int) -> libc::c_int;
+    }
+    let dir = File::open(dir)?;
+    if file_system_of(&dir)?.0 != "apfs" {
+        return Ok(false);
+    }
+    // SAFETY: a plain call on an open descriptor.
+    match unsafe { fsync_volume_np(dir.as_raw_fd(), SYNC_VOLUME_WAIT) } {
+        0 => Ok(true),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The bytes allocated for the data of `file` that are not private to it, and
+/// whether the file was ever cloned, or `None` if the file system does not
+/// say how many.
+fn shared_bytes(file: &File) -> io::Result<Option<(u64, bool)>> {
+    // From sys/stat.h; the libc crate lacks it.
+    const EF_MAY_SHARE_BLOCKS: u64 = 1;
+    #[repr(C, packed(4))]
+    struct Answer {
+        len: u32,
+        returned: libc::attribute_set_t,
+        allocated: libc::off_t,
+        private: libc::off_t,
+        flags: u64,
+    }
+    // SAFETY: integers only, for which all zeros is a value.
+    let (mut ask, mut got): (libc::attrlist, Answer) =
+        unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    ask.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    ask.commonattr = libc::ATTR_CMN_RETURNED_ATTRS;
+    ask.fileattr = libc::ATTR_FILE_DATAALLOCSIZE;
+    ask.forkattr = libc::ATTR_CMNEXT_PRIVATESIZE | libc::ATTR_CMNEXT_EXT_FLAGS;
+    // SAFETY: both point to live values, and the size is the answer's own.
+    let r = unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            (&raw mut ask).cast(),
+            (&raw mut got).cast(),
+            size_of::<Answer>(),
+            libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // An attribute the file system lacks is left out, and what follows it
+    // moves up.
+    let returned = got.returned;
+    if returned.fileattr & ask.fileattr == 0
+        || returned.forkattr & libc::ATTR_CMNEXT_PRIVATESIZE == 0
+    {
+        return Ok(None);
+    }
+    let bytes = |n: libc::off_t| u64::try_from(n).unwrap_or(0);
+    let cloned = returned.forkattr & libc::ATTR_CMNEXT_EXT_FLAGS == 0
+        || got.flags & EF_MAY_SHARE_BLOCKS != 0;
+    Ok(Some((
+        bytes(got.allocated).saturating_sub(bytes(got.private)),
+        cloned,
+    )))
+}
+
+/// Which programs have the file at `path` open, or mapped after closing it.
+/// Found by the file and not by the name it was opened under. This process
+/// is left out. Another user's processes are not seen without root. A
+/// program that only watches the file for changes does not count.
+#[cfg_attr(
+    not(any(test, debug_assertions)),
+    expect(dead_code, reason = "only the debug build's in-place lab asks")
+)]
+pub fn open_elsewhere(path: &Path) -> io::Result<super::OpenElsewhere> {
+    use super::OpenElsewhere;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    // From libproc.h; the libc crate has neither.
+    const PROC_ALL_PIDS: u32 = 1;
+    const EXCLUDE_EVTONLY: u32 = 2;
+    unsafe extern "C" {
+        fn proc_listpidspath(
+            kind: u32,
+            info: u32,
+            path: *const c_char,
+            flags: u32,
+            buffer: *mut c_void,
+            size: c_int,
+        ) -> c_int;
+    }
+
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    let mut pids: Vec<c_int> = vec![0; 64];
+    let found = loop {
+        let size = size_of_val(pids.as_slice());
+        // SAFETY: a terminated path, and a buffer with its size in bytes.
+        let filled = unsafe {
+            proc_listpidspath(
+                PROC_ALL_PIDS,
+                0,
+                c.as_ptr(),
+                EXCLUDE_EVTONLY,
+                pids.as_mut_ptr().cast(),
+                size as c_int,
+            )
+        };
+        let Ok(filled) = usize::try_from(filled) else {
+            return Err(io::Error::last_os_error());
+        };
+        if filled < size {
+            break filled / size_of::<c_int>();
+        }
+        pids.resize(pids.len() * 2, 0);
+    };
+    pids.truncate(found);
+    pids.retain(|&pid| pid > 0 && pid.cast_unsigned() != std::process::id());
+    if pids.is_empty() {
+        return Ok(OpenElsewhere::No);
+    }
+    let mut names: Vec<String> = pids
+        .into_iter()
+        .filter_map(|pid| {
+            let mut name = [0u8; 256];
+            // SAFETY: a buffer with its size, one byte kept for the end.
+            let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), 255) };
+            let name = (len > 0).then(|| CStr::from_bytes_until_nul(&name).ok())??;
+            Some(name.to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(OpenElsewhere::Yes(names))
+}
+
+/// Where the hole that `file` ends in at `end` begins, or `end` when the
+/// byte before it is data. `SEEK_DATA` answers from the filesystem's own map
+/// of unallocated ranges, so this never reads the hole. Its answer only
+/// shrinks when the filesystem counts some zeros as data. `None` when the
+/// filesystem can't say. The file's position is put back where it was, as
+/// the caller writes from there next, and only failing that is an error.
+pub(super) fn hole_before(file: &File, end: u64) -> io::Result<Option<u64>> {
+    // Only APFS was measured to back an old hole again, and only its answers
+    // are trusted with a punch.
+    if !on_apfs(file) {
+        return Ok(None);
+    }
+    let fd = file.as_raw_fd();
+    let was = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+    if was == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let found = first_hole_byte(file, end).ok();
+    if unsafe { libc::lseek(fd, was, libc::SEEK_SET) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(found)
+}
+
+fn first_hole_byte(file: &File, end: u64) -> io::Result<u64> {
+    let data_from = |at: u64| -> io::Result<u64> {
+        let at = i64::try_from(at).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        match unsafe { libc::lseek(file.as_raw_fd(), at, libc::SEEK_DATA) } {
+            -1 => match io::Error::last_os_error() {
+                // No data from `at` to the end of the file.
+                e if e.raw_os_error() == Some(libc::ENXIO) => Ok(u64::MAX),
+                e => Err(e),
+            },
+            d => Ok(d as u64),
+        }
+    };
+    // The first offset with no data between it and `end`.
+    let (mut lo, mut hi) = (0, end);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if data_from(mid)? >= end {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    // A second opinion from the other direction: a hole really starts at
+    // `lo`. Anything else and nothing is punched.
+    if lo < end {
+        let at = i64::try_from(lo).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let hole = unsafe { libc::lseek(file.as_raw_fd(), at, libc::SEEK_HOLE) };
+        if hole != at {
+            return Err(io::Error::other("SEEK_HOLE disagrees with SEEK_DATA"));
+        }
+    }
+    Ok(lo)
+}
+
+fn on_apfs(file: &File) -> bool {
+    // SAFETY: all zeros is a valid `statfs`, which the call fills.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+        return false;
+    }
+    // SAFETY: the kernel fills `f_fstypename` with a terminated name.
+    let kind = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
+    kind.to_bytes() == b"apfs"
+}
+
+/// Asks for `len` bytes at `offset` to be read into the cache ahead of
+/// use, without waiting for them. The decoders of a batch read their units
+/// at once, each a few KiB at a time, and the system's own read-ahead does
+/// not follow that many places in one file: on a cold archive they waited
+/// on the disk for each read. A hint only, so a failure is ignored.
+pub fn read_ahead(file: &File, offset: u64, len: u64) {
+    // `ra_count` is an int, so the range goes in pieces.
+    const PIECE: u64 = 1 << 30;
+    let end = offset.saturating_add(len);
+    let mut at = offset;
+    while at < end {
+        let n = (end - at).min(PIECE);
+        let (Ok(ra_offset), Ok(ra_count)) = (libc::off_t::try_from(at), libc::c_int::try_from(n))
+        else {
+            return;
+        };
+        let advice = libc::radvisory {
+            ra_offset,
+            ra_count,
+        };
+        // SAFETY: F_RDADVISE reads the struct and keeps no pointer to it.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice) } == -1 {
+            return;
+        }
+        at += n;
     }
 }
 
@@ -600,10 +1022,165 @@ impl RarName {
     }
 }
 
+/// The login keychain, where the saved password list is kept.
+#[cfg(feature = "keychain")]
+pub(crate) fn keychain() -> keyring_core::Result<std::sync::Arc<keyring_core::CredentialStore>> {
+    let store: std::sync::Arc<keyring_core::CredentialStore> =
+        apple_native_keyring_store::keychain::Store::new()?;
+    Ok(store)
+}
+
+/// A Mac app is never cut off from its keychain.
+#[cfg(feature = "keychain")]
+pub(crate) fn keychain_sandbox() -> Option<&'static str> {
+    None
+}
+
+/// The store takes no settings for its items here.
+#[cfg(feature = "keychain")]
+pub(crate) fn keychain_modifiers() -> &'static [(&'static str, &'static str)] {
+    &[]
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;
     use std::io::Write;
+
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let step = |_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+        (0..len).map(step).collect()
+    }
+
+    /// After one flush of the volume no file written just before looks
+    /// shared, so [`super::held_elsewhere`] flushes none of them on its own.
+    #[test]
+    fn one_flush_is_enough_to_ask_about_many_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..200)
+            .map(|i| {
+                let path = dir.path().join(i.to_string());
+                std::fs::write(&path, [i as u8; 3000]).unwrap();
+                std::fs::File::open(path).unwrap()
+            })
+            .collect();
+        if !super::flush_to_ask(dir.path()).unwrap() {
+            assert_ne!(super::file_system(dir.path()).unwrap().0, "apfs");
+            return;
+        }
+        for file in &files {
+            let (shared, cloned) = super::shared_bytes(file).unwrap().unwrap();
+            assert_eq!((shared, cloned), (0, false));
+        }
+    }
+
+    /// A file whose data reaches the disk while it grows ends up with blocks
+    /// past its end, and gives them back without losing a byte.
+    #[test]
+    fn a_slowly_written_file_keeps_nothing_past_its_end() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        if super::file_system(dir.path()).unwrap().0 != "apfs" {
+            return;
+        }
+        let mib = noise(1 << 20);
+        let slowly = |name: &str| {
+            let path = dir.path().join(name);
+            let mut file = std::fs::File::create(path).unwrap();
+            for _ in 0..100 {
+                file.write_all(&mib).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            file.write_all(&mib[..87]).unwrap();
+            file
+        };
+        let past_end = |file: &std::fs::File| {
+            let m = file.metadata().unwrap();
+            m.blocks() * 512 - m.len().next_multiple_of(4096)
+        };
+
+        let left = slowly("left");
+        left.sync_all().unwrap();
+        // Up to the system, and only what the rest is for.
+        eprintln!("left alone: {} bytes past the end", past_end(&left));
+
+        let file = slowly("given back");
+        assert!(super::give_back_ahead(&file).unwrap());
+        assert_eq!(past_end(&file), 0, "before the flush");
+        file.sync_all().unwrap();
+        assert_eq!(past_end(&file), 0, "after the flush");
+        let got = std::fs::read(dir.path().join("given back")).unwrap();
+        assert_eq!(got.len(), 100 * mib.len() + 87);
+        assert!(got.chunks(mib.len()).all(|c| *c == mib[..c.len()]));
+    }
+
+    /// The reason [`super::held_elsewhere`] exists: neither the answer of a
+    /// punch nor the allocated size tells that a clone kept the blocks.
+    #[test]
+    fn a_clone_holds_what_a_punch_frees() {
+        use super::super::Held;
+        const LEN: u64 = 4 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&noise(LEN as usize)).unwrap();
+        if !super::on_apfs(&file) {
+            return;
+        }
+        // Not flushed by the test: the answer must not take that for a clone.
+        assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Bytes(0));
+        // `fs::copy` clones on APFS.
+        std::fs::copy(&path, dir.path().join("clone")).unwrap();
+        assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Bytes(LEN));
+
+        assert!(super::punch_hole(&file, 0, LEN / 2).unwrap());
+        file.sync_all().unwrap();
+        assert_eq!(super::allocated_bytes(&path).unwrap(), LEN / 2);
+        assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Bytes(LEN / 2));
+
+        std::fs::remove_file(dir.path().join("clone")).unwrap();
+        assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Bytes(0));
+    }
+
+    /// `st_blocks` counts a resource fork, which is not the data's space and
+    /// must not pass for shared.
+    #[test]
+    fn a_resource_fork_is_not_shared_space() {
+        use super::super::Held;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, noise(1 << 20)).unwrap();
+        std::fs::write(path.join("..namedfork/rsrc"), noise(1 << 20)).unwrap();
+        let file = File::open(&path).unwrap();
+        if super::on_apfs(&file) {
+            assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Bytes(0));
+        }
+    }
+
+    /// The private size leaves out the compressed data of a file APFS
+    /// compresses, so all of it would pass for shared.
+    #[test]
+    fn a_compressed_file_is_not_taken_for_shared() {
+        use super::super::Held;
+        use std::os::macos::fs::MetadataExt;
+        let file = File::open("/bin/ls").unwrap();
+        if file.metadata().unwrap().st_flags() & libc::UF_COMPRESSED != 0 {
+            assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Unknown);
+        }
+    }
 
     /// One flush for a batch is only relied on where it is documented.
     /// FAT, exFAT, a network share and a FUSE volume keep one per file.

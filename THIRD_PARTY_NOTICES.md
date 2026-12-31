@@ -7,7 +7,7 @@ The root MIT License applies only to original OneZip source and documentation cr
 ### HatchZip engine (hatchzip-core)
 
 - Project: HatchZip — https://github.com/xevrion/hatchzip
-- Version: 0.2.0 (Git tag v0.2.0), modified
+- Version: 0.2.1 (Git tag v0.2.1), modified
 - Location: `third_party/hatchzip-core/`
 - Copyright: (c) 2026 Yash Bavadiya
 - License: MIT OR Apache-2.0 — `third_party/hatchzip-core/LICENSE-MIT`, `third_party/hatchzip-core/LICENSE-APACHE`

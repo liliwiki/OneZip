@@ -62,7 +62,12 @@ pub fn total_space(path: &Path) -> u64 {
     {
         return available_space(path).unwrap_or(0);
     }
-    fs4::total_space(existing_ancestor(path)).unwrap_or(0)
+    let dir = existing_ancestor(path);
+    #[cfg(windows)]
+    if let Ok((_, total)) = platform::directory_space(&dir) {
+        return total;
+    }
+    fs4::total_space(dir).unwrap_or(0)
 }
 
 /// The unit the disk holding `path` allocates files in, which the space
@@ -70,6 +75,51 @@ pub fn total_space(path: &Path) -> u64 {
 pub fn allocation_unit(path: &Path) -> u64 {
     let reported = platform::allocation_unit(&existing_ancestor(path)).ok();
     plausible_unit(reported, platform::MAX_ALLOCATION_UNIT)
+}
+
+/// A file larger than this may take [`Alloc::large`] more than its blocks
+/// while it is written.
+/// Measured on APFS: 72 of 72 files of 256 MiB written twelve at a time
+/// kept extra blocks, and none of 36 files of 160 MiB written six at a time.
+pub const LARGE_FILE: u64 = 128 << 20;
+
+/// How the disk holding the output allocates files, for the space plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alloc {
+    /// What every file is rounded up to ([`allocation_unit`]).
+    pub block: u64,
+    /// What a file larger than [`LARGE_FILE`] may hold past its blocks while
+    /// it is written ([`platform::large_file_slack`]).
+    pub large: u64,
+}
+
+impl Alloc {
+    /// How the disk holding `path` allocates files.
+    pub fn of(path: &Path) -> Self {
+        let dir = existing_ancestor(path);
+        Self {
+            block: allocation_unit(path),
+            large: platform::large_file_slack(&dir),
+        }
+    }
+
+    /// What a file of `size` bytes is planned to take, besides its record.
+    pub fn file(&self, size: u64) -> u64 {
+        let blocks = size
+            .checked_next_multiple_of(self.block)
+            .unwrap_or(u64::MAX);
+        match size > LARGE_FILE {
+            true => blocks.saturating_add(self.large),
+            false => blocks,
+        }
+    }
+}
+
+/// Blocks of `block` bytes and nothing more, as on a disk not measured.
+impl From<u64> for Alloc {
+    fn from(block: u64) -> Self {
+        Self { block, large: 0 }
+    }
 }
 
 /// What the space plan takes for an allocation unit the system reported.
@@ -200,6 +250,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .write_all(bytes)
         .and_then(|()| f.sync_all())
         .with_context(|| format!("writing {}", platform::shown_path(&tmp)));
+    if written.is_ok() {
+        log_step("full-flush", &tmp);
+    }
     // Closed before the removal or the rename, which Windows refuses on an
     // open file.
     drop(f);
@@ -219,7 +272,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             Err(_) => e,
         });
     }
-    sync_dir(path.parent().unwrap_or(Path::new(".")))
+    log_step("rename", path);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    sync_dir(dir)?;
+    log_step("full-flush", dir);
+    Ok(())
 }
 
 /// [`write_atomic`] failed before the new file took the old one's place:
@@ -278,7 +335,48 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 /// durable only once `platform::sync_batch(out)` has returned as well.
 pub fn stage_dir(dir: &Path, out: &Path) -> Result<()> {
     platform::stage_dir(dir, out)
-        .with_context(|| format!("syncing directory {}", platform::shown_path(dir)))
+        .with_context(|| format!("syncing directory {}", platform::shown_path(dir)))?;
+    log_step("fsync", dir);
+    Ok(())
+}
+
+/// In a debug build with `HATCHZIP_STEP_LOG` naming a file, appends
+/// `<step> <path>` to it: each flush, read back, journal rename and cut of
+/// a commit, so the test suite can check their order. Nothing otherwise.
+pub(crate) fn log_step(step: &str, path: &Path) {
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Option<Mutex<fs::File>>> = OnceLock::new();
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let log = LOG.get_or_init(|| {
+        let path = std::env::var_os("HATCHZIP_STEP_LOG")?;
+        let file = fs::OpenOptions::new().create(true).append(true).open(path);
+        file.ok().map(Mutex::new)
+    });
+    if let Some(log) = log {
+        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writeln!(log, "{step} {}", path.display());
+    }
+    crash_for_test(step, path);
+}
+
+/// `HATCHZIP_STEP_CRASH=<step>@<file name>@<nth>` aborts right after the nth
+/// matching step, so a test can stop a run inside [`write_atomic`].
+fn crash_for_test(step: &str, path: &Path) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let Ok(wanted) = std::env::var("HATCHZIP_STEP_CRASH") else {
+        return;
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if let Some((at, nth)) = wanted.rsplit_once('@')
+        && at == format!("{step}@{name}")
+        && nth.parse() == Ok(SEEN.fetch_add(1, Ordering::Relaxed) + 1)
+    {
+        eprintln!("STEP_CRASH {wanted}");
+        std::process::abort();
+    }
 }
 
 /// Whether punching holes in files in `dir` really gives space back. The
@@ -288,12 +386,19 @@ pub fn stage_dir(dir: &Path, out: &Path) -> Result<()> {
 /// builds: turning in-place freeing off silently was exactly what made the
 /// macOS punch flake in the TODO undiagnosable.
 pub fn can_punch(dir: &Path) -> bool {
-    let probe = dir.join(format!(".hatchzip-probe-{}", std::process::id()));
-    let verdict = punch_probe(&probe);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".hatchzip-probe-{}-{seq}", std::process::id()));
+    can_punch_at(&probe)
+}
+
+fn can_punch_at(probe: &Path) -> bool {
+    let verdict = punch_probe(probe);
     if cfg!(debug_assertions) {
         eprintln!(
             "hatchzip: punch probe in {}: {}",
-            dir.display(),
+            probe.parent().unwrap_or(probe).display(),
             verdict.describe()
         );
     }
@@ -409,6 +514,20 @@ pub fn zip_time(dt: zip::DateTime) -> Option<SystemTime> {
         dt.minute(),
         dt.second(),
     )
+}
+
+/// The time in a ZIP's extended timestamp field, beside the DOS time of the
+/// same entry. The field is signed, so a file from 1969 has its high bit
+/// set. Some writers go on past January 2038 with the same bits; the DOS
+/// time, which starts in 1980 and has no such limit, says which it is, as
+/// Info-ZIP's unzip tells them apart.
+pub fn zip_extended_time(secs: u32, dos: Option<zip::DateTime>) -> Option<SystemTime> {
+    let past_2038 = dos.is_some_and(|d| d.year() >= 2038);
+    from_epoch_secs(if past_2038 {
+        secs.into()
+    } else {
+        secs.cast_signed().into()
+    })
 }
 
 /// Seconds from 1970, negative before it.
@@ -730,7 +849,7 @@ mod tests {
             .path()
             .join(format!(".hatchzip-probe-{}", std::process::id()));
         fs::write(&there, b"keep me").unwrap();
-        assert!(!can_punch(dir.path()));
+        assert!(!can_punch_at(&there));
         assert_eq!(fs::read(&there).unwrap(), b"keep me");
     }
 

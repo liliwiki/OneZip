@@ -1,7 +1,7 @@
 # OneZip
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](https://github.com/liliwiki/OneZip)
-[![Rust](https://img.shields.io/badge/Rust-1.93+-B7410E)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.95+-B7410E)](https://www.rust-lang.org/)
 [![许可证：MIT](https://img.shields.io/badge/许可证-MIT-green.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -122,7 +122,7 @@ docs/                    最初的设计草案、发布说明
 
 ## 开发
 
-需要 Rust 1.93 或更新版本（MSVC 工具链），以及装有 C++ 工作负载和 Windows SDK 的 Visual Studio Build Tools。
+需要 Rust 1.95 或更新版本（MSVC 工具链），以及装有 C++ 工作负载和 Windows SDK 的 Visual Studio Build Tools。
 
 ```powershell
 cargo build --release

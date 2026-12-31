@@ -9,6 +9,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - Updated the Peel engine from 0.8.0 to 0.8.2. It includes OneZip's two fixes, for WinZip AE-2 encrypted zip entries and for 7z archives with encrypted file names (agouin/peel#34, agouin/peel#35), so OneZip no longer patches Peel's source.
+- Building from source now needs Rust 1.95.
+
+### Fixed
+
+- Updated the HatchZip engine from 0.2.0 to 0.2.1. When extracting while deleting, some archives lost files without any error, because the archive was removed together with content that was never extracted:
+  - tar files joined end to end: only the first one was extracted. Now refused, nothing modified; keeping the archive extracts the first one.
+  - a zip whose index holds more entries than its end record says: the extra entries were lost. Now refused, nothing modified.
+  - a 7z whose header says it is empty while the file holds data: the file was removed. Now refused as damaged, nothing modified.
+  - a tar where a link or folder is given a size: the entries after it were skipped. They are now extracted.
+  - a split archive whose later part is moved or unplugged during extraction: the missing bytes could be written as zeros. Extraction now stops before the archive is cut.
+  - resuming after files were changed during the pause: the changed files were deleted. It now stops and names them.
 
 ## [0.3.4] - 2026-12-19
 

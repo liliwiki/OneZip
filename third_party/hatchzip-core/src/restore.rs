@@ -50,6 +50,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
+use crate::archive::names::NameMode;
 use crate::archive::storage::Tail;
 use crate::archive::{self, Kind};
 use crate::engine::{self, Job};
@@ -329,8 +330,8 @@ fn restore_loaded(
     // Links are made at the very end of an extraction, so the journal holds
     // every link whose entry is already cut off. A tar hard link whose
     // target is still in the archive can't be made yet; it goes back in.
-    let (back_in, make): (Vec<&Link>, Vec<&Link>) = journal
-        .links
+    let links = engine::as_made(&journal.links);
+    let (back_in, make): (Vec<&Link>, Vec<&Link>) = links
         .iter()
         .partition(|l| l.hard && remaining.contains_key(l.target.as_path()));
     let mut expected: Vec<(PathBuf, Kind, u64)> = job
@@ -340,7 +341,13 @@ fn restore_loaded(
         .map(|i| (i.path.clone(), i.kind.clone(), i.size))
         .collect();
     expected.extend(back_in.iter().map(|l| {
-        let size = remaining[l.target.as_path()].size;
+        // As `size_links` gives it: a link to a symbolic link has none.
+        let target = remaining[l.target.as_path()];
+        let size = if target.kind == Kind::File {
+            target.size
+        } else {
+            0
+        };
         (l.path.clone(), Kind::HardLink(l.target.clone()), size)
     }));
     expected.sort_by(|a, b| a.0.cmp(&b.0));
@@ -418,6 +425,7 @@ fn restore_loaded(
             held.identity.note_append(keep, &index.append);
             held.identity.save(paths)?;
         }
+        job.storage.note_overwritten(&undo);
         journal.restoring = Some(undo);
         journal.save(paths)?;
 
@@ -455,9 +463,10 @@ fn restore_loaded(
         engine::crash_point("restore-appended");
         engine::crash_point("restore-written");
 
+        let names = journal.name_mode();
         let found = match &journal.held {
-            Some(held) => reopen_held(&held.file, &primary, given, &job.renamed),
-            None => reopen(&primary, &job, keep, new_last.as_deref(), given),
+            Some(held) => reopen_held(&held.file, &primary, given, names, &job.renamed),
+            None => reopen(&primary, &job, keep, new_last.as_deref(), given, names),
         };
         if !matches!(&found, Ok(f) if *f == expected) {
             drop(job);
@@ -488,6 +497,9 @@ fn restore_loaded(
     fsutil::sync_dir(paths.journal.parent().unwrap_or(Path::new(".")))?;
     remove(&paths.tail)?;
     remove(&paths.folders)?;
+    for state in &paths.state {
+        remove(state)?;
+    }
     if let Some(identity) = &paths.identity {
         remove(identity)?;
     }
@@ -744,14 +756,22 @@ fn left_in(job: &Job) -> HashSet<String> {
         .collect()
 }
 
-/// The password restore uses: only a RAR's. Restoring rewrites the index
-/// only and never decrypts file data, so it needs none, except where the
-/// file names are encrypted too. A RAR's new end header can be encrypted
-/// like the rest of its headers; a 7z with an encrypted header would get a
-/// new header that is not, so it is refused even with the password.
+/// Whether restore can use a password to read encrypted file names: always
+/// for RAR (whose new end header can be encrypted), and for any kept
+/// extraction (discarding progress never writes to the archive).
+fn can_decrypt_names(journal: &Journal) -> bool {
+    journal.format == archive::RAR || journal.keep
+}
+
+/// The password restore uses to open the archive. Restoring rewrites the
+/// index only and never decrypts file data, so it needs none, except where
+/// the file names are encrypted too. A RAR's new end header can be
+/// encrypted like the rest of its headers, and a kept extraction never
+/// writes to the archive; an in-place 7z with an encrypted header would
+/// get a new header that is not, so it is refused even with the password.
 fn password_for<'a>(journal: &Journal, password: Password<'a>) -> Option<&'a str> {
     match password {
-        Password::Given(p) if journal.format == archive::RAR => p,
+        Password::Given(p) if can_decrypt_names(journal) => p,
         _ => None,
     }
 }
@@ -768,13 +788,13 @@ fn open_left(
     Job::resume(journal, tail, true, given, Default::default()).map_err(|e| {
         if !e.is::<archive::PasswordNeeded>() {
             e
-        } else if matches!(password, Password::Given(_)) && journal.format == archive::RAR {
+        } else if matches!(password, Password::Given(_)) && can_decrypt_names(journal) {
             e.context(format!(
                 "{} has encrypted file names, so it can only be {what} with the password",
                 primary.display()
             ))
         } else {
-            names_encrypted(primary, what, journal.format == archive::RAR)
+            names_encrypted(primary, what, can_decrypt_names(journal))
         }
     })
 }
@@ -782,8 +802,8 @@ fn open_left(
 /// An archive that can't be read without a password the front end has no
 /// way to take, or a 7z whose new header restore could not encrypt, is
 /// refused with what to do instead.
-fn names_encrypted(primary: &Path, what: &str, rar: bool) -> anyhow::Error {
-    let why = if rar {
+fn names_encrypted(primary: &Path, what: &str, can_decrypt: bool) -> anyhow::Error {
+    let why = if can_decrypt {
         "that needs the password, which restore does not take here"
     } else {
         "restore cannot write an encrypted header for a 7z archive"
@@ -803,14 +823,16 @@ fn reopen(
     keep: u64,
     new_last: Option<&Path>,
     password: Option<&str>,
+    names: NameMode,
 ) -> Result<Vec<(PathBuf, Kind, u64)>> {
     let job = if original.storage.selected_volumes() {
-        original.reopen_volume_prefix(keep, new_last, password)?
+        original.reopen_volume_prefix(keep, new_last, password, names)?
     } else {
         Job::open_as_is(
             primary,
             false,
             password,
+            names,
             Default::default(),
             &original.renamed,
         )?
@@ -830,9 +852,10 @@ fn reopen_held(
     file: &fs::File,
     name: &Path,
     password: Option<&str>,
+    names: NameMode,
     renamed: &Renames,
 ) -> Result<Vec<(PathBuf, Kind, u64)>> {
-    let job = Job::open_held_as_is(file, name, password, renamed)?;
+    let job = Job::open_held_as_is(file, name, password, names, renamed)?;
     let mut found: Vec<_> = job
         .units
         .iter()
@@ -859,6 +882,7 @@ pub(crate) fn recover(journal: &mut Journal, paths: &Paths) -> Result<()> {
     let undo = journal.restoring.take().unwrap_or_default();
     if let Some(ids) = journal.volume_bindings()? {
         storage = storage.with_volume_bindings(ids);
+        storage.note_overwritten(&undo);
     }
     storage
         .cut_to(journal.committed_len)

@@ -59,6 +59,11 @@ pub fn of(units: &[Unit], out: &Path) -> Vec<Folder> {
     let mut folders: Vec<Folder> = Vec::new();
     let mut at: HashMap<&Path, usize> = HashMap::new();
     for item in in_order.into_iter().flat_map(|u| &u.items) {
+        // An entry for the output folder itself, as `bsdtar` writes for
+        // `.`, says nothing about a folder in it.
+        if item.path.as_os_str().is_empty() {
+            continue;
+        }
         let Some(folder) = Folder::from_item(item) else {
             continue;
         };
@@ -289,7 +294,8 @@ fn apply_one(
     Ok(mode_kept || time_kept)
 }
 
-fn to_epoch(t: SystemTime) -> (i64, u32) {
+/// Seconds and nanoseconds from 1970, the seconds rounded down.
+pub(crate) fn to_epoch(t: SystemTime) -> (i64, u32) {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
         Err(e) => {
@@ -304,7 +310,9 @@ fn to_epoch(t: SystemTime) -> (i64, u32) {
     }
 }
 
-fn from_epoch((secs, nanos): (i64, u32)) -> Option<SystemTime> {
+/// The time `secs` seconds and `nanos` nanoseconds from 1970, or `None` when
+/// the system can't represent it.
+pub(crate) fn from_epoch((secs, nanos): (i64, u32)) -> Option<SystemTime> {
     let base = if secs >= 0 {
         UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))?
     } else {

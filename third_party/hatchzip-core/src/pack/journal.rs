@@ -15,6 +15,13 @@
 //! everything after it are ignored: nothing an append adds is acted on
 //! until the append is flushed whole. Version 1 is the snapshot alone and is
 //! still read.
+//!
+//! The journal of a pack that encrypts is version 3, so a build that can't
+//! encrypt refuses it instead of packing the rest of the folder in the
+//! clear. It says only that the entries are encrypted: nothing of the
+//! password, nor anything derived from it, nor the CRC-32 of a file's
+//! content, which AE-2 leaves out of the archive too. A resume asks for the
+//! password again and checks it against the archive itself.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -34,6 +41,20 @@ use crate::{fsutil, platform};
 
 const KIND: &str = "hatchzip-pack";
 const VERSION: u32 = 2;
+/// The version of a journal whose entries are encrypted.
+const ENCRYPTED_VERSION: u32 = 3;
+/// The version of a journal that packs only some items of its folder,
+/// encrypted or not. A build that does not know it would take the whole
+/// folder for the pack's and remove what was never asked for.
+const ITEMS_VERSION: u32 = 4;
+
+fn version_of(encrypted: bool, items: bool) -> u32 {
+    match (items, encrypted) {
+        (true, _) => ITEMS_VERSION,
+        (false, true) => ENCRYPTED_VERSION,
+        (false, false) => VERSION,
+    }
+}
 
 /// A record's length and its CRC-32, each 4 bytes, little endian.
 const FRAME: usize = 8;
@@ -63,6 +84,9 @@ pub(super) struct Entry {
     /// The local header carries ZIP64 sizes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub zip64: bool,
+    /// The data is encrypted (AE-2), and `crc` is zero, as in the archive.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub encrypted: bool,
     /// The source as it was when it was read. A record only: a resume
     /// compares bytes, never this.
     pub source: Identity,
@@ -103,6 +127,9 @@ pub(super) struct Own {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FolderId {
     pub file: u64,
+    /// On Unix the device number, which a drive mounted again may have
+    /// changed. Good for as long as a program runs; a journal keeps a
+    /// [`SavedId`].
     pub volume: u64,
 }
 
@@ -116,6 +143,57 @@ impl FolderId {
             file: id.file,
             volume: id.volume,
         })
+    }
+
+    /// This id, which is of the folder at `path`, for a journal in the
+    /// folder `near`.
+    pub(crate) fn saved(self, path: &Path, near: &Path) -> SavedId {
+        SavedId {
+            id: self,
+            beside: self.beside(near),
+            made: platform::made_at(path),
+        }
+    }
+
+    /// The file number of `near`, if it is on this folder's volume.
+    fn beside(self, near: &Path) -> Option<u64> {
+        Self::of(near)
+            .ok()
+            .filter(|n| n.volume == self.volume)
+            .map(|n| n.file)
+    }
+}
+
+/// A [`FolderId`] in a journal, which may be read again after the drive was
+/// mounted again under another device number.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub(crate) struct SavedId {
+    #[serde(flatten)]
+    pub id: FolderId,
+    /// The file number of the folder the journal is in, if that is on the
+    /// same volume. When both folders are found on one volume again, each
+    /// with its own number, that volume is the same one under another
+    /// number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beside: Option<u64>,
+    /// When the folder was made, where another one can get its file number
+    /// once it is gone; see [`platform::made_at`]. Journals written before
+    /// this hold none, and are followed by the numbers alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made: Option<u64>,
+}
+
+impl SavedId {
+    /// Whether `path` names this folder now, with its journal in `near`.
+    pub fn is(&self, path: &Path, near: &Path) -> bool {
+        let numbers = FolderId::of(path).is_ok_and(|now| {
+            now == self.id
+                || (now.file == self.id.file
+                    && self.beside.is_some()
+                    && now.beside(near) == self.beside)
+        });
+        let times = || self.made.zip(platform::made_at(path));
+        numbers && times().is_none_or(|(then, now)| then == now)
     }
 }
 
@@ -146,7 +224,11 @@ pub(super) struct Journal {
     /// Which folder that was when the pack began. A resume goes on only in
     /// the same one: a path can come to name another folder, through a
     /// link put where a parent was.
-    pub source_id: FolderId,
+    pub source_id: SavedId,
+    /// The only items of the folder this pack takes, each a name directly
+    /// in it, when it was given several: the folder itself stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<String>>,
     /// The folder itself as it was before anything was removed from it,
     /// for a restore to give back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +240,9 @@ pub(super) struct Journal {
     /// Every ZIP64 field is written, for the tests.
     #[serde(default, skip_serializing_if = "is_false")]
     pub zip64: bool,
+    /// Every file is encrypted with a password, which a resume asks for.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub encrypted: bool,
     /// The archive's length after the last commit. Everything past it is an
     /// uncommitted batch, whose sources were never touched.
     pub committed_len: u64,
@@ -253,7 +338,7 @@ fn fail_after_save(path: &Path) -> Result<()> {
 
 /// A new id for a pack: 128 bits from the system's random source, by way of
 /// the keys the standard library seeds its hashers with.
-pub(super) fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let part = || {
         std::collections::hash_map::RandomState::new()
@@ -274,13 +359,23 @@ fn inside(name: &str) -> bool {
 }
 
 impl Journal {
+    /// The pack takes only `items` of its folder, each a name directly in
+    /// it, and leaves the folder itself.
+    pub fn with_items(mut self, items: Vec<String>) -> Self {
+        self.version = version_of(self.encrypted, true);
+        self.items = Some(items);
+        self
+    }
+
     /// `source` is the folder's canonical path and which folder it is.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: String,
-        (source, source_id): (&Path, FolderId),
+        (source, source_id): (&Path, SavedId),
         archive: &Path,
         method: Method,
         zip64: bool,
+        encrypted: bool,
         folders: Vec<Folder>,
         own: Option<Own>,
     ) -> Self {
@@ -290,8 +385,9 @@ impl Journal {
         };
         Self {
             kind: KIND.into(),
-            version: VERSION,
+            version: version_of(encrypted, false),
             id,
+            items: None,
             own,
             source: source.to_path_buf(),
             source_id,
@@ -299,6 +395,7 @@ impl Journal {
             method: method.into(),
             level,
             zip64,
+            encrypted,
             committed_len: 0,
             entries: Vec::new(),
             folders,
@@ -417,7 +514,7 @@ impl Journal {
             return Err(unreadable());
         }
         let version = head["version"].as_u64();
-        if version.is_none_or(|v| v > VERSION.into()) {
+        if version.is_none_or(|v| v > ITEMS_VERSION.into()) {
             bail!(
                 "{} was written by a newer version of HatchZip. Update HatchZip to go on with \
                  this pack. Nothing was modified",
@@ -443,7 +540,16 @@ impl Journal {
                 journal.replayed.set(end > at + 1);
             }
         }
-        journal.version = VERSION;
+        // The version says what the journal holds: version 1 is read as 2.
+        journal.version = version_of(journal.encrypted, journal.items.is_some());
+        let read_as = if version == Some(1) {
+            Some(VERSION.into())
+        } else {
+            version
+        };
+        if read_as != Some(journal.version.into()) {
+            return Err(unreadable());
+        }
         journal.check().map_err(|why| {
             anyhow!(
                 "{} does not describe an archive pack wrote ({why}). Nothing was modified",
@@ -504,6 +610,10 @@ impl Journal {
             if !names.insert(e.name.as_str()) {
                 return Err(format!("'{}' listed twice", e.name));
             }
+            // Every file of an encrypted pack is encrypted, and no link.
+            if e.encrypted != (self.encrypted && !e.link) || (e.encrypted && e.crc != 0) {
+                return Err(format!("the encryption of '{}'", e.name));
+            }
             if e.offset < end {
                 return Err(format!("'{}' overlaps the entry before it", e.name));
             }
@@ -533,6 +643,25 @@ impl Journal {
                 return Err(format!("'{}' listed twice", f.name));
             }
         }
+        if let Some(items) = &self.items {
+            let mut seen = HashSet::new();
+            if items.is_empty() {
+                return Err("an empty list of items".into());
+            }
+            for item in items {
+                if !inside(item) || item.contains('/') || !seen.insert(item.as_str()) {
+                    return Err(format!("the item '{item}'"));
+                }
+            }
+            // Every name the pack holds is inside one of its items.
+            let top = |name: &str| name.split('/').next().map(str::to_owned);
+            if let Some(n) = names
+                .iter()
+                .find(|n| top(n).is_none_or(|t| !seen.contains(t.as_str())))
+            {
+                return Err(format!("'{n}' is in none of the items"));
+            }
+        }
         if self.extracted && !(self.done && self.restoring) {
             return Err("an extraction back that was never started".into());
         }
@@ -560,6 +689,7 @@ mod tests {
             mode: 0o100644,
             mtime: Some(1_700_000_000),
             zip64: false,
+            encrypted: false,
             source: Identity {
                 size: compressed,
                 mtime: (0, 0),
@@ -573,9 +703,17 @@ mod tests {
     fn journal() -> Journal {
         let mut j = Journal::new(
             new_id(),
-            (Path::new("/data/site"), FolderId { file: 1, volume: 1 }),
+            (
+                Path::new("/data/site"),
+                SavedId {
+                    id: FolderId { file: 1, volume: 1 },
+                    beside: None,
+                    made: None,
+                },
+            ),
             Path::new("/data/site.zip"),
             Method::Deflate(6),
+            false,
             false,
             vec![Folder {
                 name: "docs".into(),
@@ -610,6 +748,70 @@ mod tests {
         assert_eq!(back.id.len(), 32);
         assert_eq!(back.id, j.id);
         assert_ne!(new_id(), new_id());
+    }
+
+    #[test]
+    fn a_folder_is_known_on_another_volume_only_beside_the_same_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (near, elsewhere) = (tmp.path().join("near"), tmp.path().join("elsewhere"));
+        let (ours, other) = (near.join("ours"), near.join("other"));
+        for d in [&near, &elsewhere, &ours, &other] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let id = FolderId::of(&ours).unwrap().saved(&ours, &near);
+        assert!(id.is(&ours, &near));
+        assert!(!id.is(&other, &near));
+        let moved = SavedId {
+            id: FolderId {
+                volume: id.id.volume ^ 1,
+                ..id.id
+            },
+            ..id
+        };
+        assert!(moved.is(&ours, &near));
+        assert!(!moved.is(&other, &near));
+        assert!(!moved.is(&ours, &elsewhere));
+        // Journals written before this hold no second folder.
+        let old = SavedId {
+            beside: None,
+            ..moved
+        };
+        assert!(!old.is(&ours, &near));
+    }
+
+    /// An encrypted pack's journal is version 3, which a build that can't
+    /// encrypt refuses, and every file in it is encrypted with no CRC.
+    #[test]
+    fn an_encrypted_journal_is_version_3_and_holds_no_crc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.zip.hatchzip-pack");
+        let mut j = journal();
+        j.encrypted = true;
+        j.version = ENCRYPTED_VERSION;
+        for e in &mut j.entries {
+            e.encrypted = true;
+        }
+        j.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\":3"), "{text}");
+        assert!(Journal::load(&path).unwrap().encrypted);
+
+        // A file left in the clear, or one with a CRC, is refused.
+        j.entries[0].encrypted = false;
+        j.save(&path).unwrap();
+        let err = format!("{:#}", Journal::load(&path).err().unwrap());
+        assert!(err.contains("the encryption of 'a.txt'"), "{err}");
+        j.entries[0].encrypted = true;
+        j.entries[1].crc = 7;
+        j.save(&path).unwrap();
+        let err = format!("{:#}", Journal::load(&path).err().unwrap());
+        assert!(err.contains("the encryption of 'docs/b.txt'"), "{err}");
+
+        // Version 2 that claims encryption was not written by pack.
+        j.entries[1].crc = 0;
+        j.version = VERSION;
+        j.save(&path).unwrap();
+        assert!(Journal::load(&path).is_err());
     }
 
     /// A journal can only name paths below the folder, entries that do not
@@ -690,10 +892,47 @@ mod tests {
         assert!(format!("{e:#}").contains("not a journal of a pack"));
 
         let mut newer = serde_json::to_value(journal()).unwrap();
-        newer["version"] = 3.into();
+        newer["version"] = (ITEMS_VERSION + 1).into();
         std::fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
         let e = Journal::load(&path).err().unwrap();
         assert!(format!("{e:#}").contains("newer version"));
+    }
+
+    /// A journal of some items is version 4 and reads back with them; one
+    /// whose version and items disagree, or whose entries are in none of
+    /// its items, is refused rather than read as a pack of the whole folder.
+    #[test]
+    fn a_journal_of_some_items_is_version_4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.zip.hatchzip-pack");
+        let items = vec!["a.txt".to_string(), "docs".to_string()];
+        let j = journal().with_items(items.clone());
+        j.save(&path).unwrap();
+        let back = Journal::load(&path).unwrap();
+        assert_eq!(back.version, ITEMS_VERSION);
+        assert_eq!(back.items.as_ref(), Some(&items));
+
+        let unread = |value: serde_json::Value| {
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            Journal::load(&path).err().map(|e| format!("{e:#}"))
+        };
+        let mut plain = serde_json::to_value(journal().with_items(items.clone())).unwrap();
+        plain["version"] = VERSION.into();
+        assert!(unread(plain).is_some_and(|e| e.contains("not a journal of a pack")));
+        let mut whole = serde_json::to_value(journal()).unwrap();
+        whole["version"] = ITEMS_VERSION.into();
+        assert!(unread(whole).is_some_and(|e| e.contains("not a journal of a pack")));
+        let stray = serde_json::to_value(journal().with_items(vec!["docs".into()])).unwrap();
+        assert!(unread(stray).is_some_and(|e| e.contains("in none of the items")));
+        for bad in [
+            vec![],
+            vec!["a.txt".into(), "a.txt".into()],
+            vec!["docs/a".into()],
+        ] {
+            let mut j = journal().with_items(vec!["a.txt".into(), "docs".into()]);
+            j.items = Some(bad.clone());
+            assert!(j.check().is_err(), "{bad:?} was taken");
+        }
     }
 
     /// A journal saved with two entries, then a batch of two more appended.

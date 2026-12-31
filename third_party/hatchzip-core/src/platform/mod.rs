@@ -8,6 +8,70 @@ use std::path::{Path, PathBuf};
 
 pub(crate) type FileId = [u64; 2];
 
+/// Only whole allocation units of an output file may become holes. On
+/// NTFS a sparse range also has to cover whole 64 KiB units.
+pub(crate) fn output_unit(dir: &Path, _file: &fs::File) -> Option<usize> {
+    let unit = allocation_unit(dir).ok()?;
+    if !unit.is_power_of_two() {
+        return None;
+    }
+    #[cfg(windows)]
+    let unit = unit.max(windows::PUNCH_UNIT);
+    // F_PUNCHHOLE rounds inwards using fstatfs on this file, even if
+    // statvfs reported a smaller allocation unit for the directory.
+    #[cfg(target_os = "macos")]
+    let unit = {
+        let block = macos::block_size(_file).ok()?;
+        if !block.is_power_of_two() {
+            return None;
+        }
+        unit.max(block)
+    };
+    usize::try_from(unit).ok()
+}
+
+/// On APFS an append can allocate the tail of a hole at the old EOF.
+pub(crate) const REPUNCH_AFTER_APPEND: bool = cfg!(target_os = "macos");
+
+/// [`punch_hole`] for a range on whole units from [`output_unit`] for
+/// `file`. On macOS that skips the `fstatfs` the rounding needs.
+pub(crate) fn punch_unit(file: &fs::File, offset: u64, len: u64) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    return macos::punch_blocks(file, offset, len);
+    #[cfg(not(target_os = "macos"))]
+    punch_hole(file, offset, len)
+}
+
+/// Whether [`open_exclusive`] keeps every other program from writing to the
+/// file. Elsewhere its lock is advisory, and only the file's times tell.
+#[cfg(debug_assertions)]
+pub(crate) const EXCLUDES_WRITERS: bool = cfg!(windows);
+
+/// Whether the in-place lab runs here. It needs [`data_ranges`].
+#[cfg(debug_assertions)]
+pub(crate) const INPLACE_LAB: bool = cfg!(any(target_os = "linux", windows));
+
+/// Where the hole `file` ends in at `end` begins, on the systems where
+/// [`REPUNCH_AFTER_APPEND`] holds. Only a range the filesystem itself
+/// reports as unallocated, so it reads as zeros. An error means the file's
+/// position may have moved.
+pub(crate) fn hole_before(_file: &fs::File, _end: u64) -> std::io::Result<Option<u64>> {
+    #[cfg(target_os = "macos")]
+    return macos::hole_before(_file, _end);
+    #[cfg(not(target_os = "macos"))]
+    Ok(None)
+}
+
+/// When the item at `path` was made, in microseconds since 1970, on the one
+/// system that gives a new folder the file number of a deleted one. `None`
+/// elsewhere, and where the file system keeps no such time.
+pub(crate) fn made_at(_path: &Path) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return linux::made_at(_path);
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(all(test, unix))]
@@ -32,6 +96,9 @@ pub use macos::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+
+#[cfg(unix)]
+pub(crate) use unix::create_symlink_new as create_salvaged_symlink;
 
 #[cfg(not(windows))]
 pub use fs4::available_space;
@@ -141,6 +208,18 @@ mod no_pipe_tree {
         ) -> io::Result<FolderMeta> {
             match *self {}
         }
+
+        pub fn default_mode(&self) -> Option<u32> {
+            match *self {}
+        }
+
+        pub fn folder_header(&mut self, _rel: &Path) {
+            match *self {}
+        }
+
+        pub fn restore_root(&mut self) -> io::Result<()> {
+            match *self {}
+        }
     }
 }
 
@@ -165,6 +244,70 @@ compile_error!("HatchZip has no platform module for this system yet; add one in 
 /// neither limit. Release builds ignore it.
 pub(crate) fn android_rules_forced() -> bool {
     cfg!(debug_assertions) && std::env::var_os("HATCHZIP_ANDROID_RULES").is_some()
+}
+
+/// Why Windows can't create a file or folder with this name, if it can't.
+/// Kept in the shared module so unit tests on every OS can check how
+/// trailing-space/dot renaming interacts with Windows' own name rules.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_name_problem(name: &str) -> Option<&'static str> {
+    // Windows also treats the superscript digits as port numbers, and the
+    // console and clock devices are reserved the same way; zip refuses them
+    // too, so a name it refused is never accepted here.
+    const RESERVED: &[&str] = &[
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "COM\u{b9}",
+        "COM\u{b2}",
+        "COM\u{b3}",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+        "LPT\u{b9}",
+        "LPT\u{b2}",
+        "LPT\u{b3}",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        "CONFIG$",
+    ];
+    // `CON.txt` is just as reserved as `CON`.
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        return Some("it is a reserved device name on Windows");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("Windows removes a trailing dot or space from names");
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32)
+    {
+        return Some("it contains a character that Windows does not allow in names");
+    }
+    // A name too long for the `.hatchzip-part` a file is first written
+    // under gets a shorter part name; see `engine::working_path`.
+    if name.encode_utf16().count() > 255 {
+        return Some("the name is longer than Windows allows");
+    }
+    None
 }
 
 /// Flushes a link's copy, or the text a Windows symbolic link is written
@@ -242,6 +385,41 @@ pub struct Identity {
     pub file: u64,
     /// The device, or the volume's serial number on Windows.
     pub volume: u64,
+}
+
+/// What of a file's space freeing its bytes would not give back, because
+/// something other than the file holds the same blocks: a clone, as a copy
+/// made on the same volume of APFS, btrfs or XFS often is, or a snapshot.
+/// Freeing them succeeds all the same, and the file's allocated size falls,
+/// so only asking beforehand or watching the free space tells.
+///
+/// No system gives every answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Held {
+    /// This many bytes, zero if freeing the file gives all of it back.
+    Bytes(u64),
+    /// This many bytes, by snapshots alone, which the system normally
+    /// deletes by itself when space runs short.
+    Snapshot(u64),
+    /// Nothing is known to hold any of it, but the volume can have shadow
+    /// copies, which Windows lists only for an administrator.
+    Unlisted,
+    /// The file system shares blocks, or may, and cannot be asked.
+    Unknown,
+}
+
+/// Whether anything but this process has a file open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum OpenElsewhere {
+    /// Nothing the system tells this user about.
+    No,
+    /// Something has it, with the names of the programs the system gave,
+    /// which can be none.
+    Yes(Vec<String>),
+    /// The system cannot tell.
+    Unknown,
 }
 
 /// Why pack removes no files on a network file system, in the words each
@@ -429,6 +607,43 @@ fn path_key_with(path: &Path, fold: bool) -> Vec<u8> {
     }
 }
 
+/// Only Linux and Windows can tell a file's holes; the lab refuses the rest.
+#[cfg(all(debug_assertions, not(any(target_os = "linux", windows))))]
+pub(crate) fn data_ranges(
+    _file: &std::fs::File,
+    _start: u64,
+    _end: u64,
+) -> std::io::Result<Vec<(u64, u64)>> {
+    Err(std::io::Error::other(
+        "in-place lab is unsupported on this platform",
+    ))
+}
+
+#[cfg(all(test, debug_assertions, any(target_os = "linux", windows)))]
+mod range_tests {
+    #[test]
+    fn data_ranges_leave_out_a_punched_hole() {
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("file"))
+            .unwrap();
+        super::write_all_at(&file, &vec![1; 4 * MIB as usize], 0).unwrap();
+        file.sync_all().unwrap();
+        let covered = |ranges: &[(u64, u64)]| ranges.iter().map(|(lo, hi)| hi - lo).sum::<u64>();
+        let all = super::data_ranges(&file, 0, 4 * MIB).unwrap();
+        assert_eq!(covered(&all), 4 * MIB, "{all:?}");
+        assert!(super::punch_hole(&file, MIB, 2 * MIB).unwrap());
+        file.sync_all().unwrap();
+        let left = super::data_ranges(&file, 0, 4 * MIB).unwrap();
+        assert_eq!(left, [(0, MIB), (3 * MIB, 4 * MIB)]);
+        assert_eq!(super::data_ranges(&file, MIB, 3 * MIB).unwrap(), []);
+    }
+}
+
 /// The overlap is what the next punch steps back to free the block the last
 /// one kept, so it can never exceed the margin the space estimate reserves.
 #[cfg(test)]
@@ -577,10 +792,13 @@ pub fn flush_files(files: &[PathBuf], out: &Path) -> Result<(), (usize, std::io:
             let Some(path) = files.get(i) else {
                 return;
             };
-            if let Err(e) = flush_open(path).and_then(|f| stage_file(&f, out)) {
-                let mut failed = failed.lock().unwrap_or_else(|e| e.into_inner());
-                if failed.as_ref().is_none_or(|(first, _)| i < *first) {
-                    *failed = Some((i, e));
+            match flush_open(path).and_then(|f| stage_file(&f, out)) {
+                Ok(()) => crate::fsutil::log_step("fsync", path),
+                Err(e) => {
+                    let mut failed = failed.lock().unwrap_or_else(|e| e.into_inner());
+                    if failed.as_ref().is_none_or(|(first, _)| i < *first) {
+                        *failed = Some((i, e));
+                    }
                 }
             }
         }
@@ -598,5 +816,66 @@ pub fn flush_files(files: &[PathBuf], out: &Path) -> Result<(), (usize, std::io:
     match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some(failure) => Err(failure),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use std::fs;
+
+    /// A child is given the file as its standard input, so it holds it
+    /// without having opened it by name.
+    #[test]
+    fn a_file_another_program_has_open_is_seen() {
+        use super::OpenElsewhere;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"data").unwrap();
+        // A scanner can hold a new file for a moment.
+        let settled = |want: fn(&OpenElsewhere) -> bool| {
+            let mut seen = super::open_elsewhere(&path).unwrap();
+            for _ in 0..50 {
+                if want(&seen) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                seen = super::open_elsewhere(&path).unwrap();
+            }
+            seen
+        };
+        let before = settled(|s| *s == OpenElsewhere::No);
+        if before == OpenElsewhere::Unknown {
+            return;
+        }
+        assert_eq!(before, OpenElsewhere::No);
+
+        let mut child = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60");
+            c
+        }
+        .stdin(fs::File::open(&path).unwrap())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+        let during = settled(|s| *s != OpenElsewhere::No);
+        // Asked again: the check itself left nothing behind.
+        let again = super::open_elsewhere(&path);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let OpenElsewhere::Yes(names) = during else {
+            panic!("{during:?}");
+        };
+        let program = if cfg!(windows) { "ping" } else { "sleep" };
+        assert!(
+            names.iter().any(|n| n.to_lowercase().contains(program)),
+            "{names:?}"
+        );
+        assert!(matches!(again.unwrap(), OpenElsewhere::Yes(_)));
+        assert_eq!(settled(|s| *s == OpenElsewhere::No), OpenElsewhere::No);
     }
 }

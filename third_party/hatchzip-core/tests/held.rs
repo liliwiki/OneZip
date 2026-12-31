@@ -188,7 +188,7 @@ fn run_held(l: &Layout) -> anyhow::Result<()> {
         }
         State::Resume(job, journal) => {
             println!("resumed");
-            session::clear_uncommitted(&job, &journal.output)?;
+            session::clear_uncommitted(&job, &journal.output, None)?;
             (job, journal)
         }
         State::Orphan(mut journal) => {
@@ -203,6 +203,66 @@ fn run_held(l: &Layout) -> anyhow::Result<()> {
         journal,
         paths,
         stop: &stop,
+        progress: Progress {
+            on_bytes: Box::new(|_| {}),
+            on_commit: Box::new(|_| {}),
+        },
+        keep_free: 0,
+    };
+    match run.execute()? {
+        Outcome::Finished(_) => Ok(()),
+        Outcome::Paused => anyhow::bail!("paused"),
+    }
+}
+
+/// The volumes of the split RAR in `dir`, in order.
+#[cfg(feature = "rar")]
+fn volumes(dir: &Path) -> Vec<PathBuf> {
+    (1..=7)
+        .map(|i| dir.join(format!("set.part{i}.rar")))
+        .collect()
+}
+
+/// Extracts the split RAR in the layout's folder in place, or goes on with
+/// that: handed over open, or by its path when `HELD_BY_PATH` is set.
+#[cfg(feature = "rar")]
+fn run_set(l: &Layout) -> anyhow::Result<()> {
+    let names = volumes(l.name.parent().unwrap());
+    let reads = Arc::new(Reads::default());
+    let out = Output::Named(l.out.clone());
+    let by_path = std::env::var_os("HELD_BY_PATH").is_some();
+    let (state, paths) = if by_path {
+        let (primary, paths) = session::locate(&l.name)?;
+        let state = session::open(&primary, &paths, out, None, true, None, &reads)?;
+        (state, paths)
+    } else {
+        let open = |p: &PathBuf| OpenOptions::new().read(true).write(true).open(p);
+        let first = open(&names[0])?;
+        let later = names[1..].iter().map(|p| open(p).ok()).collect();
+        let paths = l.paths();
+        let state =
+            session::open_held_set(&first, later, &names, &paths, out, None, true, None, &reads)?;
+        (state, paths)
+    };
+    let (job, journal) = match state {
+        State::Fresh(job, out) => {
+            if !by_path {
+                job.storage.vouch_file_numbers();
+            }
+            let journal = session::begin(&job, &paths, out, false, None)?;
+            (job, journal)
+        }
+        State::Resume(job, journal) => {
+            session::clear_uncommitted(&job, &journal.output, None)?;
+            (job, journal)
+        }
+        State::Orphan(_) => anyhow::bail!("nothing was left to extract"),
+    };
+    let run = Run {
+        job,
+        journal,
+        paths,
+        stop: &AtomicBool::new(false),
         progress: Progress {
             on_bytes: Box::new(|_| {}),
             on_commit: Box::new(|_| {}),
@@ -250,6 +310,12 @@ fn child() {
     let ran = match std::env::var("HELD_MODE").as_deref() {
         Ok("begin-from-a-look") => begin_from_a_look(&l),
         Ok("restore") => restore_held(&l),
+        #[cfg(feature = "rar")]
+        Ok("set") => run_set(&l),
+        #[cfg(feature = "rar")]
+        Ok("restore-set-by-path") => {
+            hatchzip_core::restore::restore(&l.name, None).map(|_| println!("restored"))
+        }
         Ok("finish-emptied") => {
             let file = open_and_move(&l);
             engine::finish_emptied_held(&l.paths(), &file)
@@ -275,6 +341,7 @@ fn spawn(root: &Path, l: &Layout, env: &[(&str, &str)]) -> ProcessOutput {
         .env_remove("HELD_VOUCH")
         .env_remove("HELD_REPLACE")
         .env_remove("HELD_LEAVE")
+        .env_remove("HELD_BY_PATH")
         .env_remove("HATCHZIP_HELD_FILE_NUMBERS")
         .env_remove("HATCHZIP_HELD_CUT_FAILS")
         .env_remove("HATCHZIP_HELD_CHANGE_AFTER_CHECK")
@@ -1224,24 +1291,43 @@ fn a_held_archive_opened_for_appending_is_refused() {
     assert!(!paths.exists());
 }
 
-/// UnRAR opens archives only by name, so a held RAR is refused before
-/// anything reads the file at that name, which may be someone else's.
+/// A held RAR is read by UnRAR through the handle, never by its name, which
+/// may be someone else's file by now: here nothing is at the name at all.
+/// A build without UnRAR, or one whose UnRAR takes only paths (Windows),
+/// refuses it before anything is touched.
 #[test]
-fn a_held_rar_is_refused() {
+fn a_held_rar_is_read_through_its_handle() {
+    use hatchzip_core::archive::{RAR_HELD, RAR_SUPPORTED};
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/tests/fixtures/rar/rar5-extras/set.rar");
     let tmp = tempfile::tempdir().unwrap();
     let l = Layout::new(tmp.path(), "set.rar");
     fs::copy(&fixture, &l.away).unwrap();
     let before = fs::read(&l.away).unwrap();
+    if RAR_SUPPORTED && RAR_HELD {
+        // Kept, as run_held extracts without HELD_IN_PLACE.
+        run_held(&l).unwrap();
+        assert!(!l.name.exists());
+        assert_eq!(fs::read(&l.away).unwrap(), before);
+        assert_eq!(
+            fs::read(l.out.join("game/config/settings.ini")).unwrap(),
+            b"volume=7\n".repeat(2_000)
+        );
+        return;
+    }
     let file = open_and_move(&l);
     let paths = l.paths();
+    let expected = if RAR_SUPPORTED {
+        "only open by its path"
+    } else {
+        "does not include RAR support"
+    };
     for writable in [false, true] {
         let refused = open_held(&file, &l, &paths, Output::Named(l.out.clone()), writable)
             .err()
             .expect("a held RAR was opened");
         assert!(
-            format!("{refused:#}").contains("only open by its path"),
+            format!("{refused:#}").contains(expected),
             "unexpected refusal: {refused:#}"
         );
     }
@@ -1859,6 +1945,109 @@ fn a_held_file_changed_above_the_cut_during_a_restore_is_refused() {
     assert!(!l.paths().any_exist());
 }
 
+/// A split RAR handed over open whose restore was killed goes on, although
+/// the restore wrote over the main header of a later volume, which its
+/// identity record covers. `restore_held` refuses split sets, so no run
+/// leaves this yet: what a kill leaves is taken from the same set extracted
+/// and restored by its path.
+#[cfg(feature = "rar")]
+#[test]
+fn a_held_rar_set_whose_restore_was_killed_resumes() {
+    if !hatchzip_core::archive::RAR_HELD {
+        return;
+    }
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/tests/fixtures/rar/rar5");
+    let whole = tempfile::tempdir().unwrap();
+    let copied = |root: &Path| {
+        for (from, to) in volumes(&fixture).iter().zip(volumes(root)) {
+            fs::copy(from, to).unwrap();
+        }
+        Layout::new(root, "set.part1.rar")
+    };
+    let l = copied(whole.path());
+    assert_ok(&spawn(whole.path(), &l, &[("HELD_MODE", "set")]));
+    let expected = snapshot(&l.out);
+    let expected: BTreeMap<_, _> = expected
+        .iter()
+        .map(|(p, data)| (p.strip_prefix(&l.out).unwrap(), data))
+        .collect();
+    assert!(!expected.is_empty());
+
+    for appended in [true, false] {
+        let (held, twin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (l, t) = (copied(held.path()), copied(twin.path()));
+        let crash = [
+            ("HELD_MODE", "set"),
+            ("HATCHZIP_BATCH_ENTRIES", "1"),
+            ("HATCHZIP_CRASH_AT", "after-journal"),
+            ("HATCHZIP_CRASH_AFTER", "5"),
+        ];
+        let killed = spawn(held.path(), &l, &crash);
+        assert!(!killed.status.success(), "{}", said(&killed));
+        let by_path = [&crash[..], &[("HELD_BY_PATH", "1")]].concat();
+        let killed = spawn(twin.path(), &t, &by_path);
+        assert!(!killed.status.success(), "{}", said(&killed));
+        let killed = spawn(
+            twin.path(),
+            &t,
+            &[
+                ("HELD_MODE", "restore-set-by-path"),
+                ("HATCHZIP_CRASH_AT", "restore-appended"),
+            ],
+        );
+        assert!(!killed.status.success(), "{}", said(&killed));
+
+        let journal_at = session::locate(&t.name).unwrap().1.journal;
+        let restoring: serde_json::Value =
+            serde_json::from_slice(&fs::read(journal_at).unwrap()).unwrap();
+        let mut journal = journal_json(&l);
+        let committed = journal["committed_len"].as_u64().unwrap();
+        assert_eq!(restoring["committed_len"], committed);
+        let undo = &restoring["restoring"];
+        let patched = undo[0][0].as_u64().expect("the restore patched nothing");
+        let first_len = journal["parts"][0][1].as_u64().unwrap();
+        assert!(patched > first_len, "a later volume was to be patched");
+        journal["restoring"] = undo.clone();
+        fs::write(l.paths().journal, journal.to_string()).unwrap();
+        let mut start = 0;
+        for (i, (to, from)) in volumes(held.path())
+            .iter()
+            .zip(volumes(twin.path()))
+            .enumerate()
+        {
+            let mut bytes = fs::read(from).unwrap_or_default();
+            if !appended {
+                bytes.truncate(committed.saturating_sub(start) as usize);
+            }
+            // Written over, so the file keeps its number.
+            fs::write(to, bytes).unwrap();
+            start += journal["parts"][i][1].as_u64().unwrap();
+        }
+
+        // A byte the restore did not write still tells the volume apart.
+        let part = volumes(held.path())
+            .into_iter()
+            .rfind(|p| fs::metadata(p).unwrap().len() > 0)
+            .unwrap();
+        flip(&part, 100);
+        let refused = spawn(held.path(), &l, &[("HELD_MODE", "set")]);
+        assert!(
+            said(&refused).contains("its first bytes are not the ones"),
+            "{}",
+            said(&refused)
+        );
+        flip(&part, 100);
+
+        assert_ok(&spawn(held.path(), &l, &[("HELD_MODE", "set")]));
+        let got = snapshot(&l.out);
+        let got: BTreeMap<_, _> = got
+            .iter()
+            .map(|(p, data)| (p.strip_prefix(&l.out).unwrap(), data))
+            .collect();
+        assert!(got == expected, "appended: {appended}");
+    }
+}
+
 /// Kills an in-place held run that leaves its archive to the app after its
 /// `after` commit, and puts the decoy at the name.
 fn crashed_leaving(root: &Path, l: &Layout, bytes: &[u8], after: &str) {
@@ -1897,6 +2086,115 @@ fn assert_left_emptied_then_finished(root: &Path, l: &Layout, files: &Files) {
     );
     assert_ok(&finished);
     assert_finished(l, "finish", true);
+}
+
+/// One xz block holding the whole tar, as `xz -T1` writes it.
+fn one_block_tar_xz(files: &Files) -> Vec<u8> {
+    let mut w =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0)).unwrap();
+    w.write_all(&tar_bytes(files)).unwrap();
+    w.finish().unwrap()
+}
+
+/// A held one-block .tar.xz is freed from inside its block, and a run that
+/// crashed after a point inside it is taken up by the next run handed the
+/// same file: the journal it loaded must compare equal to the one on the
+/// disk, which does not record where the snapshot file is.
+#[test]
+fn a_crashed_held_one_block_tar_xz_resumes_from_inside_its_block() {
+    let files = files();
+    let bytes = one_block_tar_xz(&files);
+    for point in ["stream-after-journal", "stream-after-punch"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = Layout::new(tmp.path(), "a.tar.xz");
+        l.put_archive(&bytes);
+        let env = [
+            ("HATCHZIP_CRASH_AFTER", "1"),
+            ("HELD_IN_PLACE", "1"),
+            ("HATCHZIP_STREAM_STEP", "65536"),
+        ];
+        let said_all = crash_until_done(tmp.path(), &l, &env, point);
+        assert!(said_all.len() > 1, "{point}: the run never crashed");
+        assert!(
+            said_all.iter().any(|s| s.contains("resumed")),
+            "{point}: no run was resumed"
+        );
+        assert_tree(&l.out, &files);
+        let finished = said_all
+            .last()
+            .unwrap()
+            .contains("finished after the last commit");
+        assert_finished(&l, point, !finished);
+    }
+}
+
+/// Left to the app, a point inside the block is journaled as version 18,
+/// which 0.2.0 (which reads 16) refuses, and the run resumes from it.
+#[test]
+fn a_held_one_block_tar_xz_left_to_its_app_journals_version_18_and_resumes() {
+    let files = files();
+    let tmp = tempfile::tempdir().unwrap();
+    let l = Layout::new(tmp.path(), "a.tar.xz");
+    l.put_archive(&one_block_tar_xz(&files));
+    let env = [
+        ("HELD_IN_PLACE", "1"),
+        ("HELD_LEAVE", "1"),
+        ("HATCHZIP_STREAM_STEP", "65536"),
+    ];
+    let mut crash = env.to_vec();
+    crash.extend([
+        ("HATCHZIP_CRASH_AT", "stream-after-punch"),
+        ("HATCHZIP_CRASH_AFTER", "1"),
+    ]);
+    let crashed = first_run(tmp.path(), &l, &crash);
+    assert!(!crashed.status.success(), "{}", said(&crashed));
+    let j = journal_json(&l);
+    assert_eq!(j["version"], 18, "{j}");
+    assert!(j["resume"]["stream"]["inside"].is_object(), "{j}");
+    assert_ok(&spawn(tmp.path(), &l, &env));
+    assert_left_emptied_then_finished(tmp.path(), &l, &files);
+}
+
+/// One zstd frame holding the whole tar, as the `zstd` CLI writes it, with
+/// a small window so points inside it come often.
+fn one_frame_tar_zst(files: &Files) -> Vec<u8> {
+    let mut e = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    e.window_log(17).unwrap();
+    e.include_checksum(true).unwrap();
+    e.write_all(&tar_bytes(files)).unwrap();
+    e.finish().unwrap()
+}
+
+/// A held one-frame .tar.zst is freed from inside its frame, and a run that
+/// crashed after a point inside it is taken up by the next run handed the
+/// same file: the journal it loaded, the frame's XXH64 state among it, must
+/// compare equal to the one on the disk.
+#[test]
+fn a_crashed_held_one_frame_tar_zst_resumes_from_inside_its_frame() {
+    let files = files();
+    let bytes = one_frame_tar_zst(&files);
+    for point in ["stream-after-journal", "stream-after-punch"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = Layout::new(tmp.path(), "a.tar.zst");
+        l.put_archive(&bytes);
+        let env = [
+            ("HATCHZIP_CRASH_AFTER", "1"),
+            ("HELD_IN_PLACE", "1"),
+            ("HATCHZIP_STREAM_STEP", "65536"),
+        ];
+        let said_all = crash_until_done(tmp.path(), &l, &env, point);
+        assert!(said_all.len() > 1, "{point}: the run never crashed");
+        assert!(
+            said_all.iter().any(|s| s.contains("resumed")),
+            "{point}: no run was resumed"
+        );
+        assert_tree(&l.out, &files);
+        let finished = said_all
+            .last()
+            .unwrap()
+            .contains("finished after the last commit");
+        assert_finished(&l, point, !finished);
+    }
 }
 
 /// A held run that leaves the archive to the app stops at emptied, the

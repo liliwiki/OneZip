@@ -6,12 +6,15 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+pub use super::unix::RAR_HELD;
 #[cfg(feature = "rar")]
 pub(crate) use super::unix::decode_rar_path;
 pub(crate) use super::unix::file_id;
 pub(crate) use super::unix::file_link_count;
+#[cfg(feature = "rar")]
+pub(crate) use super::unix::rar_descriptor;
 #[cfg(target_os = "linux")]
-pub use super::unix::{hold_exclusive, open_exclusive};
+pub use super::unix::{hold_exclusive, open_exclusive, settled_identity};
 // Android has its own, in `android.rs`.
 #[cfg(target_os = "linux")]
 pub use super::unix::{SYMLINKS, file_on_filesystem_of, name_problem, safe_name};
@@ -59,6 +62,44 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// The birth time of the item at `path`, a link itself, through the system
+/// call for the reason above. Nothing sets it on the file systems asked. On
+/// overlayfs a folder of a lower layer gets another one when something in it
+/// first changes, so that one is not asked. Microseconds, since ntfs3 keeps
+/// no more than 100 ns of it once the drive is mounted again.
+#[cfg(target_os = "linux")]
+pub(super) fn made_at(path: &Path) -> Option<u64> {
+    let path = super::unix::c_path(path).ok()?;
+    // SAFETY: all zeros is a valid `statfs`.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is terminated and `fs` is filled.
+    if unsafe { libc::statfs(path.as_ptr(), &mut fs) } != 0
+        || !KEEPS_NUMBERS.contains(&(fs.f_type as u32))
+    {
+        return None;
+    }
+    // SAFETY: all zeros is a valid `statx`.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is terminated and outlives the call, and `st` is
+    // filled.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_BTIME,
+            &mut st as *mut libc::statx,
+        )
+    };
+    if r != 0 || st.stx_mask & libc::STATX_BTIME == 0 {
+        return None;
+    }
+    let secs = u64::try_from(st.stx_btime.tv_sec).ok()?;
+    secs.checked_mul(1_000_000)?
+        .checked_add(u64::from(st.stx_btime.tv_nsec) / 1000)
+}
+
 /// `$XDG_STATE_HOME/hatchzip`, defaulting to `~/.local/state/hatchzip`.
 #[cfg(target_os = "linux")]
 pub fn state_dir() -> Option<std::path::PathBuf> {
@@ -73,6 +114,23 @@ pub fn state_dir() -> Option<std::path::PathBuf> {
 /// is somewhere else. Linux has nothing of the kind pack can tell.
 pub fn special_file(_path: &Path, _meta: &std::fs::Metadata) -> Option<&'static str> {
     None
+}
+
+/// Whether the item's data is in the cloud and not on this disk. Linux has
+/// no mark for that: a sync client that fetches files as they are read does
+/// it through FUSE, which looks like any other file system.
+pub fn is_placeholder(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Keeps cloud placeholders from being downloaded on the systems that have
+/// them; see [`is_placeholder`].
+pub struct NoDownloads;
+
+impl NoDownloads {
+    pub fn begin() -> Self {
+        Self
+    }
 }
 
 /// What the item at `path` carries that a ZIP made by pack does not bring
@@ -195,19 +253,6 @@ pub fn unreliable_filesystem(dir: &Path) -> Option<&'static str> {
 pub fn keeps_file_numbers(file: &File) -> io::Result<Option<bool>> {
     const MSDOS: u32 = 0x4D44;
     const EXFAT: u32 = 0x2011_BAB0;
-    // From the kernel's magic.h, and bcachefs and ZFS's own.
-    const KEEPS: [u32; 10] = [
-        0xEF53,      // ext2, ext3, ext4
-        0x5846_5342, // XFS
-        0x9123_683E, // Btrfs
-        0xF2F5_2010, // F2FS, Android's own storage
-        0x0102_1994, // tmpfs
-        0x8584_58F6, // ramfs
-        0x2FC1_2FC1, // ZFS
-        0xCA45_1A4E, // bcachefs
-        0x3153_464A, // JFS
-        0x7366_746E, // ntfs3
-    ];
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `st` is a valid `statfs` for the call to fill.
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
@@ -215,10 +260,25 @@ pub fn keeps_file_numbers(file: &File) -> io::Result<Option<bool>> {
     }
     Ok(match st.f_type as u32 {
         MSDOS | EXFAT => Some(false),
-        kind if KEEPS.contains(&kind) => Some(true),
+        kind if KEEPS_NUMBERS.contains(&kind) => Some(true),
         _ => None,
     })
 }
+
+/// Local file systems whose file numbers are inodes on disk. From the
+/// kernel's magic.h, and bcachefs and ZFS's own.
+const KEEPS_NUMBERS: [u32; 10] = [
+    0xEF53,      // ext2, ext3, ext4
+    0x5846_5342, // XFS
+    0x9123_683E, // Btrfs
+    0xF2F5_2010, // F2FS, Android's own storage
+    0x0102_1994, // tmpfs
+    0x8584_58F6, // ramfs
+    0x2FC1_2FC1, // ZFS
+    0xCA45_1A4E, // bcachefs
+    0x3153_464A, // JFS
+    0x7366_746E, // ntfs3
+];
 
 // From statfs(2) and the kernel's magic.h.
 const NETWORK: [u32; 14] = [
@@ -282,6 +342,16 @@ pub const DECODE_AHEAD_BYTES: u64 = if cfg!(target_pointer_width = "64") {
     96 << 20
 };
 
+/// The largest LZMA2 dictionary a resume point inside an xz block saves.
+/// The state is about that large, and checking it holds up to four copies
+/// in memory for a moment. A 32-bit build gets 16 MiB.
+#[cfg(target_os = "linux")]
+pub const SNAPSHOT_DICT_MAX: u32 = if cfg!(target_pointer_width = "64") {
+    64 << 20
+} else {
+    16 << 20
+};
+
 /// Linux flushes a batch with one `syncfs`, and Android each file as it is
 /// finished: nothing is left for the commit to flush file by file.
 pub const DEFER_FILE_SYNC: bool = false;
@@ -292,6 +362,11 @@ pub const DEFER_FILE_SYNC: bool = false;
 #[cfg(target_os = "linux")]
 pub fn parallel_writers(_out: &Path) -> Option<usize> {
     None
+}
+
+/// Never: no flush of another file stands in for [`sync_batch`]'s.
+pub fn full_flush_covers(_dir: &Path, _out: &Path) -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -374,9 +449,12 @@ fn flush_drive_cache(folder: &File) -> io::Result<()> {
 
 /// Whether `syncfs` on a file system of this kind writes the batch out to
 /// the drive without asking the drive to empty its own write cache. On ext4,
-/// XFS and Btrfs its `sync_fs` step does; FAT has no such step, and exFAT's
-/// does not always issue one. There a file's `fsync` (`fat_file_fsync`,
-/// `exfat_file_fsync`) ends with a cache flush of the whole device, and so
+/// XFS and Btrfs its `sync_fs` step does. FAT has no such step; exFAT had
+/// one until it was removed, and that one flushed the cache only when it
+/// changed the volume's dirty flag. `syncfs` then only writes and waits
+/// (`sync_filesystem` in `fs/sync.c`). There a file's `fsync`
+/// (`fat_file_fsync`, `exfat_file_fsync`, which folders use as well) ends
+/// with `blkdev_issue_flush`, a cache flush of the whole device, and so
 /// does one of the output folder: once `syncfs` has waited for every write,
 /// that one flush covers the batch, as one per file would.
 #[cfg(target_os = "linux")]
@@ -397,6 +475,10 @@ pub fn stage_file(file: &File, _out: &Path) -> io::Result<()> {
 pub fn stage_dir(dir: &Path, _out: &Path) -> io::Result<()> {
     sync_dir(dir)
 }
+
+/// Asks for `len` bytes at `offset` to be read into the cache ahead of
+/// use. Not done here: it was only measured on macOS (see `macos.rs`).
+pub fn read_ahead(_file: &File, _offset: u64, _len: u64) {}
 
 /// Drops the cached pages that hold `len` bytes at `offset`, so the next
 /// read of them goes to the disk (see [`super::Uncached`]).
@@ -489,9 +571,192 @@ pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     }
 }
 
+/// How much of `file` a reflinked copy or a snapshot holds too, by the
+/// extents btrfs and XFS mark as shared (`FIEMAP_EXTENT_SHARED`). The other
+/// file systems named here share no blocks between files. ZFS and bcachefs
+/// do, and were not found to tell for one file.
+pub fn held_elsewhere(file: &File) -> io::Result<super::Held> {
+    use super::Held;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is a valid `statfs` for the call to fill.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match st.f_type as u32 {
+        0x9123_683E | 0x5846_5342 => shared_extents(file), // btrfs, XFS
+        0xEF53 | 0xF2F5_2010 | 0x0102_1994 | 0x8584_58F6 | 0x3153_464A => {
+            Ok(Held::Bytes(0)) // ext4, F2FS, tmpfs, ramfs, JFS
+        }
+        _ => Ok(Held::Unknown),
+    }
+}
+
+/// Writes out everything the file system of `dir` still has in memory, for
+/// a caller about to ask [`held_elsewhere`] about many files: on btrfs and
+/// XFS each answer waits for that file's own data to be written. Returns
+/// whether there was a reason to; the other file systems answer without.
+#[cfg(target_os = "linux")]
+pub fn flush_to_ask(dir: &Path) -> io::Result<bool> {
+    if !matches!(filesystem(dir), Some((BTRFS_MAGIC | XFS_MAGIC, _))) {
+        return Ok(false);
+    }
+    let dir = File::open(dir)?;
+    // SAFETY: a plain call on an open descriptor.
+    match unsafe { libc::syncfs(dir.as_raw_fd()) } {
+        0 => Ok(true),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn shared_extents(file: &File) -> io::Result<super::Held> {
+    const FS_IOC_FIEMAP: u32 = 0xC020_660B;
+    /// Flush first, so that every extent has its place on disk.
+    const FLAG_SYNC: u32 = 1;
+    const EXTENT_LAST: u32 = 1;
+    const EXTENT_SHARED: u32 = 0x2000;
+    const COUNT: usize = 256;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        reserved: [u64; 2],
+        flags: u32,
+        reserved_too: [u32; 3],
+    }
+    #[repr(C)]
+    struct Map {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        count: u32,
+        reserved: u32,
+        extents: [Extent; COUNT],
+    }
+
+    // SAFETY: integers only, for which all zeros is a value.
+    let mut map: Box<Map> = Box::new(unsafe { std::mem::zeroed() });
+    let (mut start, mut shared) = (0u64, 0u64);
+    loop {
+        map.start = start;
+        map.length = u64::MAX - start;
+        map.flags = FLAG_SYNC;
+        map.mapped = 0;
+        map.count = COUNT as u32;
+        // SAFETY: the kernel fills at most `count` extents behind the header.
+        if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut *map) } != 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS) => Ok(super::Held::Unknown),
+                _ => Err(e),
+            };
+        }
+        let extents = &map.extents[..(map.mapped as usize).min(COUNT)];
+        let shares = extents.iter().filter(|e| e.flags & EXTENT_SHARED != 0);
+        shared = shares.fold(shared, |sum, e| sum.saturating_add(e.length));
+        let Some(last) = extents.last() else { break };
+        let next = last.logical.saturating_add(last.length);
+        if last.flags & EXTENT_LAST != 0 || next <= start {
+            break;
+        }
+        start = next;
+    }
+    Ok(super::Held::Bytes(shared))
+}
+
+/// Whether anything has the file at `path` open, or mapped after closing it.
+/// This process counts too, so the caller must hold no handle to it.
+///
+/// Asked with a write lease, which the kernel grants only on a file nothing
+/// else has open, whoever has it. It takes the file's owner or
+/// `CAP_LEASE` and a file system with leases. The lease is given up at once:
+/// a program opening the file in that moment waits for it.
+///
+/// The names come from `/proc`, which shows only this user's processes.
+/// Where there is no lease, finding one there still answers yes.
+#[cfg_attr(
+    not(any(test, debug_assertions)),
+    expect(dead_code, reason = "only the debug build's in-place lab asks")
+)]
+pub fn open_elsewhere(path: &Path) -> io::Result<super::OpenElsewhere> {
+    use super::OpenElsewhere;
+    // Of fcntl.h; the libc crate lacks it here.
+    const F_SETSIG: libc::c_int = 10;
+
+    let file = open_read_no_follow(path)?;
+    let fd = file.as_raw_fd();
+    // An open that breaks the lease raises a signal here, by default SIGIO,
+    // which ends the process. SIGURG is ignored unless someone asks for it.
+    // SAFETY: plain calls on an open descriptor.
+    let set = unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
+            && libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK as libc::c_int) == 0
+    };
+    if set {
+        // SAFETY: as above.
+        unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK as libc::c_int) };
+        return Ok(OpenElsewhere::No);
+    }
+    let refused = io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+    let names = holders(&file)?;
+    Ok(match (refused, names.is_empty()) {
+        (false, true) => OpenElsewhere::Unknown,
+        _ => OpenElsewhere::Yes(names),
+    })
+}
+
+/// The names of the other processes that have `file` open, of those whose
+/// descriptors `/proc` lets this user see.
+fn holders(file: &File) -> io::Result<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let ours = file.metadata()?;
+    let same = |m: std::fs::Metadata| (m.dev(), m.ino()) == (ours.dev(), ours.ino());
+    let mut names = Vec::new();
+    for process in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let pid = process.file_name();
+        let pid = pid.to_str().and_then(|n| n.parse::<u32>().ok());
+        if pid.is_none_or(|pid| pid == std::process::id()) {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        if fds
+            .flatten()
+            .any(|fd| std::fs::metadata(fd.path()).is_ok_and(same))
+        {
+            let name = std::fs::read(process.path().join("comm")).unwrap_or_default();
+            names.push(String::from_utf8_lossy(&name).trim_end().to_owned());
+        }
+    }
+    names.retain(|n| !n.is_empty());
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 const BTRFS_MAGIC: i64 = 0x9123_683E;
 const ZFS_MAGIC: i64 = 0x2FC1_2FC1;
 const NFS_MAGIC: i64 = 0x6969;
+#[cfg(target_os = "linux")]
+const XFS_MAGIC: i64 = 0x5846_5342;
+
+/// Nothing to give back: only APFS was seen to keep blocks it took ahead of a
+/// file (see `macos.rs`).
+pub fn give_back_ahead(_file: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Nothing: only APFS was seen to keep blocks past a large file's data
+/// (see `macos.rs`); the file systems here were not measured.
+pub fn large_file_slack(_dir: &Path) -> u64 {
+    0
+}
 
 /// The unit files take space in where `dir` lives, from `statvfs`, except
 /// where that figure is not one. ZFS reports its record size, 128 KiB by
@@ -650,10 +915,11 @@ pub fn system_folders() -> Vec<std::path::PathBuf> {
 }
 
 /// An archive path as UnRAR's C interface takes it: a narrow string here.
-#[cfg(feature = "rar")]
+/// Android's bindings take a wide one, which `android.rs` has.
+#[cfg(all(feature = "rar", target_os = "linux"))]
 pub struct RarName(std::ffi::CString);
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", target_os = "linux"))]
 impl RarName {
     pub fn new(path: &Path) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
@@ -681,10 +947,11 @@ pub use pipe::{PipeSource, PipeTree};
 mod pipe {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{CStr, CString, OsStr};
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
 
     use crate::platform::{FolderMeta, Lookup, NoUnnamedFiles};
@@ -693,6 +960,10 @@ mod pipe {
     /// open for a moment while a path is walked, and one for the file being
     /// written, so the run holds at most 64.
     const FOLDER_PINS: usize = 60;
+
+    // A folder the run makes must protect its children until archived
+    // modes are set, deepest first. The process umask still applies.
+    const NEW_FOLDER_MODE: u32 = 0o755;
 
     /// File systems that have taken `O_TMPFILE` for as long as the kernel
     /// has had it. A folder there that the run can't write to still tells
@@ -780,10 +1051,19 @@ mod pipe {
         pin: Option<OwnedFd>,
     }
 
+    enum Created {
+        Unprotected,
+        Implicit,
+        Archived,
+    }
+
     /// The output folder of one `extract -` run on Linux.
     pub struct PipeTree {
         root: OwnedFd,
         root_volume: Volume,
+        created_root: bool,
+        /// The mode to restore where the umask allows more than 0755.
+        default_mode: Option<u32>,
         pins: HashMap<PathBuf, Pin>,
         clock: u64,
         /// Every folder ever pinned, so one opened again is checked to be
@@ -791,7 +1071,7 @@ mod pipe {
         seen: HashMap<PathBuf, Ident>,
         /// Folders this run created, and whether their parent kept anyone
         /// else from putting another folder in their place.
-        created: HashMap<PathBuf, bool>,
+        created: HashMap<PathBuf, Created>,
         /// Volumes below the output already checked to take files with no
         /// name.
         volumes: HashSet<Volume>,
@@ -814,36 +1094,76 @@ mod pipe {
         direct: bool,
     }
 
+    impl Drop for PipeTree {
+        fn drop(&mut self) {
+            if self.default_mode.is_none() {
+                return;
+            }
+            // A stopped run has no complete metadata to apply. Give back
+            // write access only on implicit folders, keeping the original error.
+            let mut paths: Vec<_> = self
+                .created
+                .iter()
+                .filter(|(_, kind)| matches!(kind, Created::Implicit))
+                .map(|(path, _)| path.clone())
+                .collect();
+            paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+            for path in paths {
+                let _ = self.set_folder(&path, None, None);
+            }
+            let _ = self.restore_root();
+        }
+    }
+
     impl PipeTree {
-        /// Opens `out`, following any link in the path as given, and
-        /// decides whether this run can use files with no name there.
+        pub fn folder_header(&mut self, rel: &Path) {
+            if let Some(kind @ Created::Implicit) = self.created.get_mut(rel) {
+                *kind = Created::Archived;
+            }
+        }
+
+        /// Creates `out` if needed, opens it following any link in the path
+        /// as given, and decides whether it can use files with no name there.
         /// `None` only when it positively can't: the file system or kernel
         /// has no `O_TMPFILE` or no `statx` (Linux before 4.11, or a sandbox
         /// that forbids it), or `/proc` is not mounted. See [`takes_unnamed`]
         /// for a check the output's permissions get in the way of.
         pub fn open(out: &Path) -> io::Result<Option<Self>> {
-            if knob("HATCHZIP_PIPE_UNSUPPORTED").is_some() || !proc_mounted() {
+            if !proc_mounted() {
                 return Ok(None);
             }
-            let root = open_at(
-                libc::AT_FDCWD,
-                &cstr(out.as_os_str())?,
-                libc::O_PATH | libc::O_DIRECTORY,
-            )?;
+            let default_mode = default_folder_mode();
+            let (root, created) = open_root(out)?;
+            // A writable parent allows substitution between mkdirat and openat.
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
             let st = match stat_fd(root.as_raw_fd()) {
                 Ok(st) => st,
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                    // Even without statx, fstat can confirm ownership for the fallback.
+                    let root = File::from(root);
+                    if created
+                        && let Some(mode) = default_mode
+                        && let Ok(meta) = root.metadata()
+                        && meta.uid() == me
+                    {
+                        restore_default(&proc_path(root.as_raw_fd()), mode, meta.mode())?;
+                    }
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
             };
-            if !takes_unnamed(root.as_raw_fd()) {
+            let created_root = created && st.uid == me;
+            if knob("HATCHZIP_PIPE_UNSUPPORTED").is_some() || !takes_unnamed(root.as_raw_fd()) {
+                restore_output(root.as_raw_fd(), created_root, default_mode)?;
                 return Ok(None);
             }
             let budget = raise_file_limit().saturating_sub(RESERVED_FILES).max(16);
             Ok(Some(Self {
                 root_volume: st.volume,
                 root,
+                created_root,
+                default_mode,
                 pins: HashMap::new(),
                 clock: 0,
                 seen: HashMap::new(),
@@ -1081,10 +1401,13 @@ mod pipe {
         pub fn set_folder(
             &mut self,
             rel: &Path,
-            mode: Option<u32>,
+            archived_mode: Option<u32>,
             mtime: Option<(i64, u32)>,
         ) -> io::Result<FolderMeta> {
-            if self.created.get(rel) != Some(&true) {
+            if !matches!(
+                self.created.get(rel),
+                Some(Created::Implicit | Created::Archived)
+            ) {
                 return Ok(FolderMeta::NotOwned);
             }
             let dir = match self.folder(rel, false, &mut Vec::new()) {
@@ -1101,11 +1424,10 @@ mod pipe {
                 Err(e) => return Err(e),
             };
             let path = proc_path(dir);
-            if let Some(mode) = mode {
-                // SAFETY: `path` is terminated.
-                if unsafe { libc::chmod(path.as_ptr(), (mode & 0o777) as libc::mode_t) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+            if let Some(mode) = archived_mode {
+                set_mode(&path, mode & 0o777)?;
+            } else if let Some(mode) = self.default_mode {
+                restore_default(&path, mode, stat_fd(dir)?.mode)?;
             }
             if let Some((secs, nanos)) = mtime {
                 let times = [
@@ -1125,6 +1447,17 @@ mod pipe {
                 }
             }
             Ok(FolderMeta::Set)
+        }
+
+        pub fn default_mode(&self) -> Option<u32> {
+            self.default_mode
+        }
+
+        /// Give write access back to the output itself last.
+        pub fn restore_root(&mut self) -> io::Result<()> {
+            restore_output(self.root.as_raw_fd(), self.created_root, self.default_mode)?;
+            self.default_mode = None;
+            Ok(())
         }
 
         /// `linkat` from an open file to `rel`, which never replaces.
@@ -1186,7 +1519,8 @@ mod pipe {
                 let fd = match self.open_dir(parent.0, &cname) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
                         // SAFETY: `cname` is terminated and the parent is open.
-                        if unsafe { libc::mkdirat(parent.0, cname.as_ptr(), 0o777) } == 0 {
+                        if unsafe { libc::mkdirat(parent.0, cname.as_ptr(), NEW_FOLDER_MODE) } == 0
+                        {
                             fresh = true;
                         } else {
                             let e = io::Error::last_os_error();
@@ -1228,7 +1562,12 @@ mod pipe {
                     self.volumes.insert(st.volume);
                 }
                 if fresh {
-                    self.created.insert(at.clone(), protects(parent.0));
+                    let kind = if protects(parent.0) {
+                        Created::Implicit
+                    } else {
+                        Created::Unprotected
+                    };
+                    self.created.insert(at.clone(), kind);
                     made.push(at.clone());
                 }
                 let raw = fd.as_raw_fd();
@@ -1333,6 +1672,87 @@ mod pipe {
                 libc::mkdirat(root, from.as_ptr(), 0o777);
             }
         }
+    }
+
+    /// Only the output itself needs to protect entries during the run.
+    /// Strip trailing slashes and dots so even `out/.` is made as `out`.
+    fn open_root(out: &Path) -> io::Result<(OwnedFd, bool)> {
+        let out: PathBuf = out.components().collect();
+        let name = cstr(out.as_os_str())?;
+        let flags = libc::O_PATH | libc::O_DIRECTORY;
+        match open_at(libc::AT_FDCWD, &name, flags) {
+            Ok(root) => return Ok((root, false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // Creating the parent of a missing `a/b/..` would also create the
+        // output itself with ordinary mkdir -p permissions.
+        let (parent, last) = split(&out).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use a new output path without a trailing ..",
+            )
+        })?;
+        let last = cstr(last)?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            fs::create_dir_all(parent)?;
+            parent
+        };
+        let parent = open_at(libc::AT_FDCWD, &cstr(parent.as_os_str())?, flags)?;
+        // SAFETY: `last` is terminated and the same parent stays open for both calls.
+        let created =
+            unsafe { libc::mkdirat(parent.as_raw_fd(), last.as_ptr(), NEW_FOLDER_MODE) } == 0;
+        if !created {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        Ok((open_dir_at(parent.as_raw_fd(), &last)?, created))
+    }
+
+    fn restore_output(root: RawFd, created: bool, mode: Option<u32>) -> io::Result<()> {
+        if created && let Some(mode) = mode {
+            restore_default(&proc_path(root), mode, stat_fd(root)?.mode)?;
+        }
+        Ok(())
+    }
+
+    /// Calling `umask` would change it for every thread. If procfs cannot
+    /// tell us, leave the permissions the kernel gave the folder alone.
+    fn default_folder_mode() -> Option<u32> {
+        let status = fs::read("/proc/self/status").ok()?;
+        let mask = status
+            .split(|&b| b == b'\n')
+            .find_map(|line| line.strip_prefix(b"Umask:"))?;
+        let mask = u32::from_str_radix(std::str::from_utf8(mask).ok()?.trim(), 8).ok()?;
+        let mode = 0o777 & !mask;
+        (mode & 0o022 != 0).then_some(mode)
+    }
+
+    fn restore_default(path: &CStr, mode: u32, current: u32) -> io::Result<()> {
+        // Keep group inheritance from the parent. Some mounts fix the
+        // permissions at mount time and reject even the normal mkdir mode.
+        let inherited = current & libc::S_ISGID;
+        match set_mode(path, mode | inherited) {
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn set_mode(path: &CStr, mode: u32) -> io::Result<()> {
+        // SAFETY: `path` is terminated.
+        if unsafe { libc::chmod(path.as_ptr(), mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Whether nobody but this user (or root) can rename entries in the
@@ -1549,8 +1969,115 @@ mod pipe {
     }
 }
 
+/// The Secret Service (GNOME Keyring, KWallet, KeePassXC) over the session
+/// bus, where the saved password list is kept.
+#[cfg(all(feature = "keychain", target_os = "linux"))]
+pub(crate) fn keychain() -> keyring_core::Result<std::sync::Arc<keyring_core::CredentialStore>> {
+    let store: std::sync::Arc<keyring_core::CredentialStore> =
+        zbus_secret_service_keyring_store::Store::new()?;
+    Ok(store)
+}
+
+/// The sandbox the program runs in, when it has one that may keep it from
+/// the Secret Service: a Flatpak without `--talk-name=org.freedesktop.secrets`,
+/// or a snap without the `password-manager-service` plug connected.
+#[cfg(all(feature = "keychain", target_os = "linux"))]
+pub(crate) fn keychain_sandbox() -> Option<&'static str> {
+    if Path::new("/.flatpak-info").exists() {
+        Some("Flatpak")
+    } else if std::env::var_os("SNAP").is_some() {
+        Some("snap")
+    } else {
+        None
+    }
+}
+
+/// The store takes no settings for its items here.
+#[cfg(all(feature = "keychain", target_os = "linux"))]
+pub(crate) fn keychain_modifiers() -> &'static [(&'static str, &'static str)] {
+    &[]
+}
+
+/// The parts of `start..end` that hold data rather than a hole. Moves the
+/// file's position.
+#[cfg(debug_assertions)]
+#[cfg(target_os = "linux")]
+pub(crate) fn data_ranges(file: &File, start: u64, end: u64) -> io::Result<Vec<(u64, u64)>> {
+    let seek = |at: u64, whence| -> io::Result<u64> {
+        let at = libc::off_t::try_from(at).map_err(|_| io::ErrorKind::InvalidInput)?;
+        loop {
+            // SAFETY: a plain call on a descriptor open for as long as `file` is.
+            let found = unsafe { libc::lseek(file.as_raw_fd(), at, whence) };
+            if found >= 0 {
+                return Ok(found as u64);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    };
+    let mut result = Vec::new();
+    let mut at = start;
+    while at < end {
+        let data = match seek(at, libc::SEEK_DATA) {
+            Ok(data) if data < end => data,
+            Ok(_) => break,
+            // No data from here to the end of the file.
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
+            Err(e) => return Err(e),
+        };
+        let next = seek(data, libc::SEEK_HOLE)?.min(end);
+        if next <= data {
+            return Err(io::Error::other("invalid extent"));
+        }
+        result.push((data, next));
+        at = next;
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
+    /// Runs on whatever holds the temporary folder: `TMPDIR` on btrfs or XFS
+    /// shows the sharing, ext4 that there is none.
+    #[test]
+    fn a_reflinked_copy_holds_the_blocks() {
+        use super::super::Held;
+        use std::os::fd::AsRawFd;
+        const FICLONE: u32 = 0x4004_9409;
+        const LEN: u64 = 4 << 20;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let noise: Vec<u8> = (0..LEN).map(|i| (i * i % 251) as u8).collect();
+        std::fs::write(&path, noise).unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let alone = super::held_elsewhere(&file).unwrap();
+        if alone == Held::Unknown {
+            return;
+        }
+        assert_eq!(alone, Held::Bytes(0));
+        let copy = std::fs::File::create(dir.path().join("copy")).unwrap();
+        // SAFETY: two open descriptors.
+        let cloned = unsafe { libc::ioctl(copy.as_raw_fd(), FICLONE as _, file.as_raw_fd()) } == 0;
+        let all = if cloned { LEN } else { 0 };
+        assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Bytes(all));
+        // XFS has reflinks since 4.16 and mkfs turns them on, so a run there
+        // that shares nothing tests nothing.
+        if std::env::var_os("HATCHZIP_EXPECT_REFLINK").is_some() {
+            assert!(cloned);
+        }
+        drop(copy);
+        std::fs::remove_file(dir.path().join("copy")).unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(super::held_elsewhere(&file).unwrap(), Held::Bytes(0));
+    }
+
     /// On 32-bit Android (armeabi-v7a) the C library's `off_t` is 32 bits,
     /// so a file offset past 2 GiB given to `fallocate`, `ftruncate` and the
     /// like is cut short. The code Android builds must call their 64-bit
