@@ -46,7 +46,7 @@ OneZip enables HatchZip's `rar` feature, which compiles the UnRAR source code by
 ### 7-Zip (7z.dll)
 
 - Project: 7-Zip — https://www.7-zip.org
-- Version: 26.06, x64, unmodified `7z.dll` from the official distribution
+- Version: 26.07, x64, unmodified `7z.dll` from the official distribution
 - Location: `third_party/7zip/7z.dll`, installed next to OneZip.exe
 - Copyright: (C) 1999-2026 Igor Pavlov
 - License: GNU LGPL 2.1 or later, with parts under the BSD 3-Clause and BSD 2-Clause licenses, and the unRAR license restriction for its RAR code — `third_party/7zip/License.txt`, shipped as `7-Zip-License.txt`
